@@ -229,3 +229,4 @@ __marimo__/
 
 # Local tests directory — not part of the published project
 tests/
+.DS_Store
