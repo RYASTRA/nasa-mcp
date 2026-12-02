@@ -1,12 +1,12 @@
 # nasa-mcp
 
-A unified [MCP](https://modelcontextprotocol.io) server that exposes the 16 APIs in the [NASA API portal](https://api.nasa.gov) and two NASA Earthdata APIs, CMR Search and Harmony.
+A unified [MCP](https://modelcontextprotocol.io) server that exposes NASA's own APIs: 15 of the 16 in the [NASA API portal](https://api.nasa.gov) (all but the TLE API, which NASA lists but does not run) and two NASA Earthdata APIs, CMR Search and Harmony.
 
 Built with [FastMCP](https://gofastmcp.com) + httpx, and shipped as a Docker image so it runs with **nothing but Docker** on your machine — no Python, uv, or pyenv required.
 
 ## What's covered
 
-33 tools across 18 APIs:
+31 tools across 17 APIs:
 
 | API | Tools |
 |-----|-------|
@@ -26,7 +26,6 @@ Built with [FastMCP](https://gofastmcp.com) + httpx, and shipped as a Docker ima
 | SSD/CNEOS | `ssd_close_approaches`, `ssd_fireballs`, `ssd_sentry` |
 | TechPort | `techport_projects`, `techport_project` |
 | TechTransfer | `tech_transfer` |
-| TLE | `tle_search`, `tle_get` |
 | Vesta/Moon/Mars Trek | `trek_tile_url` (WMTS tile-URL builder) |
 
 Per-API parameter reference lives in [`docs/`](docs/).
@@ -53,7 +52,7 @@ You pass the key into the container at runtime with `-e` — it is never baked i
 docker run --rm -i -e NASA_API_KEY=your_key_here nasa-mcp
 ```
 
-The non-NASA-hosted services (EONET, Exoplanet Archive, Mars weather, NIVL, OSDR, SSC, SSD/CNEOS, TLE, GIBS, Trek) need no key. `mars_weather` pulls Curiosity's live REMS feed from `mars.nasa.gov`, which is keyless.
+The NASA services outside api.nasa.gov (EONET, Exoplanet Archive, Mars weather, NIVL, OSDR, SSC, SSD/CNEOS, TechTransfer, GIBS, Trek) need no key. `mars_weather` pulls Curiosity's live REMS feed from `mars.nasa.gov`, which is keyless.
 
 > **Security note:** the key lives only in your `docker run -e` flag or your MCP client config — never commit it. `.dockerignore` keeps `.env` out of the build context (so it can't be baked into the image) and `.gitignore` excludes `.env` from version control.
 

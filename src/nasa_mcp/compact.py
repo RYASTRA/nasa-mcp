@@ -246,6 +246,11 @@ def plain_text(markup: Any, max_chars: int) -> Any:
 # --------------------------------------------------------------------------- #
 def sentry_view(data: Any, limit: int) -> Any:
     """Rank Sentry rows by risk and keep the top `limit` (0 keeps them all)."""
+    if isinstance(data, dict) and data.get("removed"):
+        return {**data, "note": (
+            f"JPL removed this object from the Sentry risk list on {str(data['removed'])[:10]}, "
+            "usually because new observations ruled out its potential impacts."
+        )}
     if not isinstance(data, dict) or not isinstance(data.get("data"), list):
         return data
     rows = data["data"]
@@ -490,6 +495,35 @@ def techport_view(data: Any) -> Any:
         "benefits": plain_text(project.get("benefits"), 600),
         "last_updated": project.get("lastUpdated"),
     })
+
+
+# --------------------------------------------------------------------------- #
+# TechTransfer
+# --------------------------------------------------------------------------- #
+def tech_transfer_view(data: Any, limit: int) -> Any:
+    """TechTransfer matches with named fields, plain-text titles and short descriptions.
+
+    The service returns each match as a 13-item row rather than an object.
+    """
+    rows = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return data
+    shown = rows[:limit] if limit > 0 else rows
+    items = [
+        _drop_empty({
+            "case_number": row[1],
+            "title": plain_text(row[2], 200),
+            "description": plain_text(row[3], 400),
+            "category": row[5],
+            "release": row[6],
+            "url": row[8],
+            "center": row[9],
+            "image": row[10],
+        })
+        for row in shown
+        if isinstance(row, list) and len(row) > 10
+    ]
+    return {"total": data.get("total", len(rows)), "shown": len(items), "results": items}
 
 
 # --------------------------------------------------------------------------- #

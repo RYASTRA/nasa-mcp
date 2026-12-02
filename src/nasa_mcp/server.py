@@ -1,13 +1,15 @@
 """
-nasa-mcp: a unified MCP server for NASA's public APIs (api.nasa.gov and friends).
+nasa-mcp: a unified MCP server for NASA's public APIs.
 
-One server exposing tools for all 16 APIs listed in the "Browse APIs" section of
-api.nasa.gov, plus NASA Earthdata's CMR Search and Harmony:
+Every tool calls a NASA service: the NASA-run APIs in the "Browse APIs" section
+of api.nasa.gov, plus NASA Earthdata's CMR Search and Harmony:
 
   APOD, Asteroids NeoWs, DONKI, EONET, EPIC, Exoplanet Archive, GIBS, Mars
   weather (Curiosity/MSL), NASA Image & Video Library, Open Science Data Repository,
-  Satellite Situation Center, SSD/CNEOS, TechPort, TechTransfer, TLE, and the
+  Satellite Situation Center, SSD/CNEOS, TechPort, TechTransfer, and the
   Vesta/Moon/Mars Trek WMTS tile services.
+
+The catalog's TLE API is left out on purpose: NASA lists it but does not run it.
 
 The keyed NASA endpoints use an API key read from the NASA_API_KEY environment
 variable (falling back to DEMO_KEY, which is heavily rate-limited). Get a free key
@@ -39,8 +41,10 @@ from nasa_mcp.compact import (
     neo_view,
     nivl_view,
     osdr_view,
+    plain_text,
     sentry_view,
     ssc_view,
+    tech_transfer_view,
     techport_view,
 )
 from nasa_mcp.earthdata import register_earthdata
@@ -158,11 +162,20 @@ def _retry_delay(attempt: int, limit: int, started: float, timeout: float) -> Op
     return delay
 
 
+_HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+
+
+def _error_body(response: httpx.Response) -> str:
+    """The readable part of an error body: an HTML page's title, or text without markup."""
+    title = _HTML_TITLE.search(response.text[:2_000])
+    return plain_text(title.group(1) if title else response.text, 300)
+
+
 def _request_error(url: str, exc: httpx.HTTPError, attempt: int, timeout: float) -> ToolError:
     """Say what failed and how often, without leaking the API key."""
     tries = f" after {attempt} attempts" if attempt > 1 else ""
     if isinstance(exc, httpx.HTTPStatusError):
-        body = exc.response.text[:300].strip()
+        body = _error_body(exc.response)
         message = f"{url} -> HTTP {exc.response.status_code}{tries}" + (
             f": {body}" if body else "."
         )
@@ -184,7 +197,9 @@ def _parse(r: httpx.Response) -> Any:
     # so scrub the key from every body before it can reach a tool result.
     ctype = r.headers.get("content-type", "")
     text = _scrub(r.text)
-    if "json" in ctype and text:
+    # Some APIs mislabel JSON (EONET says application/rss+xml, TechTransfer says
+    # text/html), so try JSON whenever the body looks like it, whatever the label.
+    if text and ("json" in ctype or text.lstrip()[:1] in ("{", "[")):
         try:
             return json.loads(text)
         except json.JSONDecodeError:
@@ -522,6 +537,26 @@ def _sol_summary(s: dict) -> dict:
     }
 
 
+_STALE_DAYS = 30
+
+
+def _feed_age(newest: Optional[str]) -> dict:
+    """How old the newest sol in the REMS feed is, with a note when it looks stale."""
+    info: dict[str, Any] = {"newest_data": newest, "data_age_days": None}
+    try:
+        newest_day = datetime.date.fromisoformat(newest or "")
+    except ValueError:
+        return info
+    age = (datetime.datetime.now(datetime.timezone.utc).date() - newest_day).days
+    info["data_age_days"] = age
+    if age > _STALE_DAYS:
+        info["note"] = (
+            f"NASA's REMS feed has nothing newer than {newest} ({age} days ago); "
+            "it may have stopped updating."
+        )
+    return info
+
+
 @mcp.tool
 async def mars_weather(
     limit: Optional[int] = 10,
@@ -530,7 +565,8 @@ async def mars_weather(
 ) -> Any:
     """Recent per-Sol Mars surface weather from the Curiosity rover (MSL / REMS).
 
-    Live feed from mars.nasa.gov (no API key needed), updated within a few days.
+    Feed from mars.nasa.gov (no API key needed). It is not always current:
+    `newest_data` and `data_age_days` say how fresh it is.
     Sols are returned newest-first with air and ground temperature (°C), pressure
     (Pa), atmospheric opacity, UV index, season/solar-longitude, and sunrise/sunset.
     Curiosity's wind and humidity sensors are degraded, so those fields are usually
@@ -552,6 +588,7 @@ async def mars_weather(
         raise ToolError(f"Unexpected response from Mars weather feed: {data!r:.200}")
 
     soles = data.get("soles") or []
+    newest = next((s.get("terrestrial_date") for s in soles if s.get("terrestrial_date")), None)
     if sol is not None:
         soles = [s for s in soles if str(s.get("sol")) == str(sol)]
     if date is not None:
@@ -566,7 +603,8 @@ async def mars_weather(
             "NASA/JPL-Caltech & Centro de Astrobiología (CAB) — Curiosity rover "
             "REMS, via mars.nasa.gov"
         ),
-        "disclaimer": descriptions.get("disclaimer_en"),
+        "disclaimer": " ".join(str(descriptions.get("disclaimer_en") or "").split()) or None,
+        **_feed_age(newest),
         "sol_count": len(soles),
         "soles": [_sol_summary(s) for s in soles],
     }
@@ -758,31 +796,28 @@ async def techport_project(project_id: int, full: bool = False) -> Any:
 # --------------------------------------------------------------------------- #
 # TechTransfer — patents, software, spinoffs
 # --------------------------------------------------------------------------- #
+# api.nasa.gov/techtransfer now answers every query with its documentation page,
+# so query the TechTransfer service it fronts directly (no API key needed).
+TECH_TRANSFER = "https://technology.nasa.gov/api/api"
+
+
 @mcp.tool
 async def tech_transfer(
-    category: Literal["patent", "patent_issued", "software", "spinoff"], query: str
+    category: Literal["patent", "patent_issued", "software", "spinoff"],
+    query: str,
+    limit: int = 20,
+    full: bool = False,
 ) -> Any:
     """Search NASA's TechTransfer catalog. `query` is a free-text search string.
 
-    `category`: patent, patent_issued (how a patent was issued), software, or spinoff.
+    `category`: patent, patent_issued (issued patents), software, or spinoff.
+    Returns up to `limit` matches (0 = all) with plain-text titles and short
+    descriptions; `full=True` returns the catalog's raw rows.
     """
-    url = f"{NASA}/techtransfer/{category}/?{quote(query)}&api_key={NASA_KEY}"
-    return await _get(url)
-
-
-# --------------------------------------------------------------------------- #
-# TLE — two-line element sets (tle.ivanstanojevic.me)
-# --------------------------------------------------------------------------- #
-@mcp.tool
-async def tle_search(search: str) -> Any:
-    """Search current two-line element sets (orbital data) by satellite name."""
-    return await _get("https://tle.ivanstanojevic.me/api/tle", {"search": search})
-
-
-@mcp.tool
-async def tle_get(satellite_number: int) -> Any:
-    """Get the current TLE for a satellite by its catalog (NORAD) number, e.g. 25544 (ISS)."""
-    return await _get(f"https://tle.ivanstanojevic.me/api/tle/{satellite_number}")
+    data = await _get(f"{TECH_TRANSFER}/{category}/{quote(query, safe='')}")
+    if not isinstance(data, dict) or "results" not in data:
+        raise ToolError("TechTransfer returned an unexpected response instead of search results.")
+    return data if full else tech_transfer_view(data, limit)
 
 
 # --------------------------------------------------------------------------- #
