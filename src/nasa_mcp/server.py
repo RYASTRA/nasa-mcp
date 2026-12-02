@@ -17,10 +17,13 @@ at https://api.nasa.gov.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import os
+import re
 from contextlib import asynccontextmanager
 from functools import cache
+from time import monotonic
 from typing import Any, Literal, Optional
 from urllib.parse import quote
 
@@ -28,6 +31,18 @@ import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
+from nasa_mcp.compact import (
+    EmptyResultNote,
+    ResultSizeLimit,
+    neo_browse_view,
+    neo_feed_view,
+    neo_view,
+    nivl_view,
+    osdr_view,
+    sentry_view,
+    ssc_view,
+    techport_view,
+)
 from nasa_mcp.earthdata import register_earthdata
 
 try:  # optional convenience: load NASA_API_KEY from a local .env if available
@@ -69,9 +84,13 @@ mcp = FastMCP(
         "(DONKI/CNEOS accept the same format). Keyed NASA endpoints use the "
         "NASA_API_KEY env var, defaulting to the rate-limited DEMO_KEY. "
         "DONKI uses the public CCMC API and needs no key. Earthdata tools use "
-        "the EARTHDATA_TOKEN environment variable for authenticated requests."
+        "the NASA_EARTHDATA_TOKEN environment variable for authenticated requests. "
+        "Large responses are summarized; tools that do this accept full=True for "
+        "the raw record. Any result over the size limit is trimmed and starts with "
+        "a _truncated note."
     ),
     lifespan=_lifespan,
+    middleware=[ResultSizeLimit(), EmptyResultNote()],
 )
 
 register_earthdata(mcp, _http)
@@ -89,60 +108,112 @@ def _clean(params: dict) -> dict:
     return {k: v for k, v in params.items() if v is not None}
 
 
-# Transient upstream conditions worth retrying: rate-limit + 5xx. (NASA's APOD
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _check_date(value: Optional[str], name: str) -> Optional[str]:
+    """Reject anything but a real YYYY-MM-DD date; some APIs silently ignore bad ones."""
+    if value is None:
+        return None
+    try:
+        valid = bool(_ISO_DATE.fullmatch(value)) and bool(datetime.date.fromisoformat(value))
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ToolError(f"{name} must be a real date in YYYY-MM-DD form, not {value!r}.")
+    return value
+
+
+# Transient upstream conditions worth retrying: rate limits and 5xx. (NASA's APOD
 # endpoint, for instance, intermittently 503s and recovers within seconds.)
 _RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-_MAX_ATTEMPTS = 3  # total tries (so up to 2 retries)
+_MAX_ATTEMPTS = 3  # tries for rate limits, 5xx responses and dropped connections
+_MAX_TIMEOUT_ATTEMPTS = 2  # a service that timed out once usually times out again
+_ATTEMPT_TIMEOUT = 15.0  # seconds allowed for each try
+_ADQL_TIMEOUT = 45.0  # Exoplanet Archive queries can be slow
+_CALL_BUDGET = 50.0  # seconds for a whole call; MCP clients commonly give up at 60
 _BACKOFF_BASE = 0.5  # seconds; doubled each retry (0.5s, 1.0s, ...)
+
+
+def _describe(exc: Exception) -> str:
+    """Name an error even when its message is empty, as httpx timeouts often are."""
+    detail = str(exc).strip()
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+
+
+def _attempt_limit(exc: httpx.HTTPError) -> int:
+    """How many tries an error deserves: one for client errors, fewer for timeouts."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return _MAX_ATTEMPTS if exc.response.status_code in _RETRY_STATUSES else 1
+    if isinstance(exc, httpx.TimeoutException):
+        return _MAX_TIMEOUT_ATTEMPTS
+    return _MAX_ATTEMPTS if isinstance(exc, httpx.TransportError) else 1
+
+
+def _retry_delay(attempt: int, limit: int, started: float, timeout: float) -> Optional[float]:
+    """Seconds to wait before the next try, or None when the call should give up."""
+    delay = _BACKOFF_BASE * 2 ** (attempt - 1)
+    if attempt >= limit or monotonic() - started + delay + timeout > _CALL_BUDGET:
+        return None
+    return delay
+
+
+def _request_error(url: str, exc: httpx.HTTPError, attempt: int, timeout: float) -> ToolError:
+    """Say what failed and how often, without leaking the API key."""
+    tries = f" after {attempt} attempts" if attempt > 1 else ""
+    if isinstance(exc, httpx.HTTPStatusError):
+        body = exc.response.text[:300].strip()
+        message = f"{url} -> HTTP {exc.response.status_code}{tries}" + (
+            f": {body}" if body else "."
+        )
+    elif isinstance(exc, httpx.TimeoutException):
+        message = (
+            f"{url} did not answer within {timeout:g} s{tries} ({type(exc).__name__}). "
+            "The service may be down or overloaded; try again later."
+        )
+    elif isinstance(exc, httpx.TransportError):
+        message = f"Could not reach {url}{tries}: {_describe(exc)}"
+    else:
+        message = f"Request to {url} failed: {_describe(exc)}"
+    return ToolError(_scrub(message))
+
+
+def _parse(r: httpx.Response) -> Any:
+    """Decode a successful response body, scrubbing the API key from it first."""
+    # Some APIs echo the request URL back (NeoWs page links carry api_key=...),
+    # so scrub the key from every body before it can reach a tool result.
+    ctype = r.headers.get("content-type", "")
+    text = _scrub(r.text)
+    if "json" in ctype and text:
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            # JSON content-type but an unparseable/empty body — fall back to text.
+            pass
+    return {"content_type": ctype, "text": text}
 
 
 async def _get(
     url: str,
     params: Optional[dict] = None,
     headers: Optional[dict] = None,
-    timeout: Any = httpx.USE_CLIENT_DEFAULT,
+    timeout: float = _ATTEMPT_TIMEOUT,
 ) -> Any:
-    last_exc: Optional[Exception] = None
-    for attempt in range(_MAX_ATTEMPTS):
+    """GET with quick retries for transient failures, inside the per-call time budget."""
+    started = monotonic()
+    attempt = 0
+    while True:
+        attempt += 1
         try:
             r = await _http().get(url, params=params, headers=headers, timeout=timeout)
             r.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            # Retry transient server/rate-limit responses; surface everything else.
-            if (
-                e.response.status_code in _RETRY_STATUSES
-                and attempt < _MAX_ATTEMPTS - 1
-            ):
-                last_exc = e
-                await asyncio.sleep(_BACKOFF_BASE * 2**attempt)
-                continue
-            body = e.response.text[:300]
-            raise ToolError(
-                _scrub(f"{url} -> HTTP {e.response.status_code}: {body}")
-            ) from e
-        except httpx.TransportError as e:
-            # Timeouts, connection resets, DNS hiccups — transient; retry.
-            if attempt < _MAX_ATTEMPTS - 1:
-                last_exc = e
-                await asyncio.sleep(_BACKOFF_BASE * 2**attempt)
-                continue
-            raise ToolError(
-                _scrub(f"Request to {url} failed after {_MAX_ATTEMPTS} attempts: {e}")
-            ) from e
         except httpx.HTTPError as e:
-            # Non-transport protocol errors (e.g. bad URL) — not worth retrying.
-            raise ToolError(_scrub(f"Request to {url} failed: {e}")) from e
-        # Reached only on success — every except above continues or raises.
-        ctype = r.headers.get("content-type", "")
-        if "json" in ctype and r.content:
-            try:
-                return r.json()
-            except json.JSONDecodeError:
-                # JSON content-type but an unparseable/empty body — fall back to text.
-                pass
-        return {"content_type": ctype, "text": r.text}
-    # Loop only exits via continue/return/raise; this satisfies type-checkers.
-    raise ToolError(_scrub(f"Request to {url} failed: {last_exc}"))
+            delay = _retry_delay(attempt, _attempt_limit(e), started, timeout)
+            if delay is None:
+                raise _request_error(url, e, attempt, timeout) from e
+            await asyncio.sleep(delay)
+            continue
+        return _parse(r)
 
 
 # --------------------------------------------------------------------------- #
@@ -178,32 +249,48 @@ async def apod(
 # Asteroids NeoWs — Near Earth Object Web Service
 # --------------------------------------------------------------------------- #
 @mcp.tool
-async def neo_feed(start_date: str, end_date: Optional[str] = None) -> Any:
+async def neo_feed(
+    start_date: str, end_date: Optional[str] = None, full: bool = False
+) -> Any:
     """Near-Earth asteroids by closest-approach date range (max 7 days per request).
 
     Dates are YYYY-MM-DD; if end_date is omitted the API uses 7 days after start_date.
+    Returns each asteroid's size, hazard flags and its approach in the range;
+    `full=True` returns NASA's complete records.
     """
-    return await _get(
+    data = await _get(
         f"{NASA}/neo/rest/v1/feed",
         _clean({"start_date": start_date, "end_date": end_date, "api_key": NASA_KEY}),
     )
+    return data if full else neo_feed_view(data)
 
 
 @mcp.tool
-async def neo_lookup(asteroid_id: str) -> Any:
-    """Look up a single asteroid by its NASA JPL small-body (SPK) ID, e.g. '3542519'."""
-    return await _get(
+async def neo_lookup(asteroid_id: str, full: bool = False) -> Any:
+    """Look up a single asteroid by its NASA JPL small-body (SPK) ID, e.g. '3542519'.
+
+    Returns its size, hazard flags, orbit, its next and most recent close
+    approaches (any planet) and its closest approach to Earth; `full=True`
+    returns every recorded close approach.
+    """
+    data = await _get(
         f"{NASA}/neo/rest/v1/neo/{quote(asteroid_id)}", {"api_key": NASA_KEY}
     )
+    return data if full else neo_view(data)
 
 
 @mcp.tool
-async def neo_browse(page: int = 0, size: int = 20) -> Any:
-    """Browse the overall near-Earth asteroid dataset, paginated."""
-    return await _get(
+async def neo_browse(page: int = 0, size: int = 20, full: bool = False) -> Any:
+    """Browse the overall near-Earth asteroid dataset, paginated.
+
+    Returns each asteroid's size, hazard flags and next close approach;
+    `full=True` returns NASA's complete records.
+    """
+    data = await _get(
         f"{NASA}/neo/rest/v1/neo/browse",
         {"page": page, "size": size, "api_key": NASA_KEY},
     )
+    return data if full else neo_browse_view(data)
 
 
 # --------------------------------------------------------------------------- #
@@ -246,6 +333,9 @@ async def donki(
 
     Uses NASA's public CCMC API; no API key is required.
     """
+    # DONKI ignores dates it can't read and answers with its default window instead.
+    _check_date(start_date, "start_date")
+    _check_date(end_date, "end_date")
     params: dict[str, Any] = {
         "startDate": start_date,
         "endDate": end_date,
@@ -288,6 +378,10 @@ async def eonet_events(
     `status` open/closed, `days` = look-back window, `source` e.g. 'InciWeb',
     `category` an EONET category id (see eonet_categories).
     """
+    if days is not None and days < 1:
+        raise ToolError("days must be 1 or more.")
+    if limit is not None and limit < 1:
+        raise ToolError("limit must be 1 or more.")
     return await _get(
         "https://eonet.gsfc.nasa.gov/api/v3/events",
         _clean(
@@ -322,6 +416,7 @@ async def epic(
     Default returns the most recent set. Pass `date` (YYYY-MM-DD) for a specific day,
     or `list_available_dates=True` to list every available date.
     """
+    _check_date(date, "date")  # EPIC answers an unreadable date with an empty list
     if list_available_dates:
         path = f"/EPIC/api/{collection}/all"
     elif date:
@@ -342,11 +437,13 @@ async def exoplanet_query(
 
     Example: "select pl_name, hostname, disc_year from ps where disc_year > 2020".
     Common tables: `ps` (planetary systems), `pscomppars`, `cumulative` (KOI).
+    Queries must finish within about 45 seconds: add TOP n or a WHERE clause for
+    large tables.
     """
     return await _get(
         "https://exoplanetarchive.ipac.caltech.edu/TAP/sync",
         {"query": query, "format": output_format},
-        timeout=httpx.Timeout(120.0),  # ADQL queries can be slow; allow more headroom
+        timeout=_ADQL_TIMEOUT,
     )
 
 
@@ -444,6 +541,9 @@ async def mars_weather(
       - `sol`: return only this Martian day number.
       - `date`: return only this Earth date (YYYY-MM-DD).
     """
+    _check_date(date, "date")
+    if limit is not None and limit < 0:
+        raise ToolError("limit must be 0 (all sols) or more.")
     data = await _get(
         MSL_WEATHER_FEED,
         {"feed": "weather", "category": "msl", "feedtype": "json", "ver": "1.0"},
@@ -482,9 +582,18 @@ async def nivl_search(
     year_start: Optional[str] = None,
     year_end: Optional[str] = None,
     page: Optional[int] = None,
+    page_size: int = 20,
+    full: bool = False,
 ) -> Any:
-    """Search the NASA Image and Video Library (images.nasa.gov)."""
-    return await _get(
+    """Search the NASA Image and Video Library (images.nasa.gov).
+
+    Returns `page_size` hits per page (1-100): ID, title, date, short description
+    and a preview image link. Pass a hit's nasa_id to nivl_asset for its files;
+    `full=True` returns the library's complete records.
+    """
+    if not 1 <= page_size <= 100:
+        raise ToolError("page_size must be between 1 and 100.")
+    data = await _get(
         "https://images-api.nasa.gov/search",
         _clean(
             {
@@ -493,9 +602,11 @@ async def nivl_search(
                 "year_start": year_start,
                 "year_end": year_end,
                 "page": page,
+                "page_size": page_size,
             }
         ),
     )
+    return data if full else nivl_view(data)
 
 
 @mcp.tool
@@ -531,26 +642,35 @@ async def osdr_study_files(accession: str) -> Any:
 
 
 @mcp.tool
-async def osdr_study_metadata(accession: str) -> Any:
-    """Get the full metadata set for an OSDR study accession number, e.g. '137'."""
-    return await _get(
+async def osdr_study_metadata(accession: str, full: bool = False) -> Any:
+    """Get metadata for an OSDR study accession number, e.g. '137'.
+
+    Returns the study's title, description, design, factors, organisms, assays,
+    protocols, people and publications; `full=True` returns the complete ISA-Tab
+    metadata, including every sample and process record.
+    """
+    data = await _get(
         f"https://osdr.nasa.gov/osdr/data/osd/meta/{quote(accession, safe=',')}"
     )
+    return data if full else osdr_view(data)
 
 
 # --------------------------------------------------------------------------- #
 # Satellite Situation Center (SSCWeb)
 # --------------------------------------------------------------------------- #
 @mcp.tool
-async def ssc_observatories() -> Any:
+async def ssc_observatories(search: Optional[str] = None, full: bool = False) -> Any:
     """List spacecraft/observatories tracked by the Satellite Situation Center.
 
-    Use the returned IDs with SSCWeb's location services for orbit/region queries.
+    Returns each observatory's ID, name and coverage dates; `search` keeps those
+    whose ID or name contains the text. Use the IDs with SSCWeb's location
+    services for orbit/region queries. `full=True` returns SSC's raw listing.
     """
-    return await _get(
+    data = await _get(
         "https://sscweb.gsfc.nasa.gov/WS/sscr/2/observatories",
         headers={"Accept": "application/json"},
     )
+    return data if full else ssc_view(data, search)
 
 
 # --------------------------------------------------------------------------- #
@@ -593,16 +713,21 @@ async def ssd_fireballs(
 
 
 @mcp.tool
-async def ssd_sentry(designation: Optional[str] = None) -> Any:
+async def ssd_sentry(
+    designation: Optional[str] = None, limit: int = 20, full: bool = False
+) -> Any:
     """JPL CNEOS Sentry Earth-impact risk data.
 
-    Omit `designation` for the summary table of all monitored objects, or pass one
-    (e.g. '99942' or '2011 AG5') for object-specific impact details.
+    Omit `designation` for the monitored objects, highest cumulative Palermo scale
+    first, or pass one (e.g. '101955' for Bennu) for its summary and potential
+    impacts, most probable first. `limit` caps the rows (0 = all); `full=True`
+    returns JPL's raw response.
     """
-    return await _get(
+    data = await _get(
         "https://ssd-api.jpl.nasa.gov/sentry.api",
         _clean({"des": designation}),
     )
+    return data if full else sentry_view(data, limit)
 
 
 # --------------------------------------------------------------------------- #
@@ -618,11 +743,16 @@ async def techport_projects(updated_since: Optional[str] = None) -> Any:
 
 
 @mcp.tool
-async def techport_project(project_id: int) -> Any:
-    """Get a single TechPort technology project's full record by numeric ID."""
-    return await _get(
+async def techport_project(project_id: int, full: bool = False) -> Any:
+    """Get a TechPort technology project by numeric ID.
+
+    Returns its title, status, dates, organizations, readiness levels, people and
+    plain-text description; `full=True` returns TechPort's complete record.
+    """
+    data = await _get(
         f"{NASA}/techport/api/projects/{project_id}", {"api_key": NASA_KEY}
     )
+    return data if full else techport_view(data)
 
 
 # --------------------------------------------------------------------------- #

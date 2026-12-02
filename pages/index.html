@@ -86,7 +86,7 @@ docker build -t nasa-mcp .</code></pre>
             <p>Choose a local stdio server, set the command to <code>docker</code>, and use the arguments from the Claude Desktop example. Set <code>NASA_API_KEY</code> through your client’s environment settings if you have a key.</p>
           </details>
           <p class="note">Some tools use a NASA API key. The server defaults to the rate-limited <code>DEMO_KEY</code> when the variable is unset. You can <a href="https://api.nasa.gov/">get a free NASA API key</a> and store it in your local client configuration.</p>
-          <p class="note">Public CMR searches work without credentials. Harmony uses a personal <a href="https://urs.earthdata.nasa.gov/">Earthdata Login</a> bearer token. Set <code>EARTHDATA_TOKEN</code> in the client's environment and add <code>-e EARTHDATA_TOKEN</code> before <code>nasa-mcp</code> in the Docker arguments.</p>
+          <p class="note">Public CMR searches work without credentials. Harmony uses a personal <a href="https://urs.earthdata.nasa.gov/">Earthdata Login</a> bearer token. Set <code>NASA_EARTHDATA_TOKEN</code> in the client's environment and add <code>-e NASA_EARTHDATA_TOKEN</code> before <code>nasa-mcp</code> in the Docker arguments.</p>
         </li>
         <li>
           <h3>Try a prompt</h3>

@@ -17,6 +17,14 @@ import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
+from nasa_mcp.compact import (
+    cmr_collection_view,
+    cmr_granule_view,
+    cmr_items_view,
+    count_associations,
+    harmony_capabilities_view,
+)
+
 CMR = "https://cmr.earthdata.nasa.gov"
 HARMONY = "https://harmony.earthdata.nasa.gov"
 
@@ -24,6 +32,8 @@ HARMONY = "https://harmony.earthdata.nasa.gov"
 # when an upstream sends a file inline or omits Content-Length.
 _RESPONSE_LIMIT = 2_000_000
 _BINARY_LIMIT = 96_000
+# One try per call, because a GET can start a Harmony job; stay inside client limits.
+_TIMEOUT = 30.0
 _CMR_HEADER_NAMES = {
     "cmr-hits", "cmr-request-id", "cmr-search-after", "cmr-scroll-id", "cmr-timed-out",
     "cmr-shapefile-original-point-count", "cmr-shapefile-simplified-point-count",
@@ -121,7 +131,9 @@ def _redirect(response: httpx.Response, result: dict, token: str) -> dict:
     except httpx.InvalidURL:
         raise ToolError("NASA returned an invalid redirect.") from None
     if target.host == "urs.earthdata.nasa.gov":
-        raise ToolError("Earthdata Login is required. Set or renew EARTHDATA_TOKEN on the server.")
+        raise ToolError(
+            "Earthdata Login is required. Set or renew NASA_EARTHDATA_TOKEN on the server."
+        )
     if target.scheme != "https" or target.username or target.password:
         raise ToolError("NASA returned an unexpected redirect.")
     location = str(target)
@@ -153,7 +165,7 @@ def _http_error(status: int, detail: str, token: str) -> ToolError:
         detail = detail.replace(token, "***")
     message = f"NASA Earthdata returned HTTP {status}. {detail.strip()}".rstrip()
     if status in {401, 403}:
-        message += " Check EARTHDATA_TOKEN and your NASA collection permissions."
+        message += " Check NASA_EARTHDATA_TOKEN and your NASA collection permissions."
     return ToolError(message)
 
 
@@ -187,17 +199,34 @@ async def _response_data(response: httpx.Response, result: dict, token: str) -> 
                 "Response exceeds the MCP size limit. Use a smaller search page, "
                 "or request asynchronous Harmony processing for download links."
             )
+    elif buffer and not (is_json or is_text):
+        result["base64_data"] = base64.b64encode(buffer).decode("ascii")
     elif buffer:
+        text = buffer.decode(encoding, errors="replace")
+        if token:  # never hand the Earthdata Login token back in a result
+            text = text.replace(token, "***")
         if is_json:
             try:
-                result["data"] = json.loads(buffer)
+                result["data"] = json.loads(text)
             except ValueError:
                 raise ToolError("NASA returned an invalid JSON response.") from None
-        elif is_text:
-            result["text"] = buffer.decode(encoding, errors="replace")
         else:
-            result["base64_data"] = base64.b64encode(buffer).decode("ascii")
+            result["text"] = text
     return result
+
+
+def _transport_error(exc: httpx.HTTPError, origin: str, token: str) -> ToolError:
+    """Say why an Earthdata request failed, without retrying or leaking the token."""
+    if isinstance(exc, httpx.TimeoutException):
+        reason = f"no answer within {_TIMEOUT:g} s"
+    else:
+        reason = f"{type(exc).__name__}: {exc}".rstrip(": ")
+    if token:
+        reason = reason.replace(token, "***")
+    message = f"Could not complete the Earthdata request ({reason})."
+    if origin == HARMONY:
+        message += " If it started a Harmony job, check the jobs list before trying again."
+    return ToolError(message)
 
 
 async def _request(
@@ -211,9 +240,11 @@ async def _request(
     pagination: dict[str, str] | None = None,
     requires_login: bool = False,
 ) -> dict:
-    token = os.environ.get("EARTHDATA_TOKEN", "").strip()
+    token = os.environ.get("NASA_EARTHDATA_TOKEN", "").strip()
     if requires_login and not token:
-        raise ToolError("Set EARTHDATA_TOKEN on the server using an Earthdata Login bearer token.")
+        raise ToolError(
+            "Set NASA_EARTHDATA_TOKEN on the server using an Earthdata Login bearer token."
+        )
     headers = dict(pagination or {})
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -226,7 +257,7 @@ async def _request(
     try:
         async with http().stream(
             method, origin + path, params=query, headers=headers,
-            follow_redirects=False, **request_body,
+            follow_redirects=False, timeout=_TIMEOUT, **request_body,
         ) as response:
             result = {
                 "status_code": response.status_code,
@@ -238,11 +269,8 @@ async def _request(
             if response.has_redirect_location:
                 return _redirect(response, result, token)
             return await _response_data(response, result, token)
-    except httpx.HTTPError:
-        raise ToolError(
-            "Could not complete the Earthdata request. For a job submission, check Harmony's "
-            "jobs list before trying again."
-        ) from None
+    except httpx.HTTPError as exc:
+        raise _transport_error(exc, origin, token) from None
 
 
 def _bbox(bbox: BBox) -> BBox:
@@ -294,10 +322,13 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
         provider: str | None = None,
         page_size: int = 20,
         search_after: str | None = None,
+        full: bool = False,
     ) -> dict:
         """Find Earthdata datasets. Use cmr-search-after in headers for the next page.
 
         Examples of LiDAR collection short names: GEDI02_A, ATL03 and ATL08.
+        Each dataset is summarized (concept ID, dates, coverage, platforms,
+        service support); full=True returns CMR's complete UMM records.
         """
         if not 1 <= page_size <= 2000:
             raise ToolError("CMR page_size must be between 1 and 2000.")
@@ -305,11 +336,12 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
             "keyword": keyword, "short_name": short_name, "version": version,
             "provider": provider, "page_size": page_size,
         }
-        return await _request(
+        result = await _request(
             http, CMR, "/search/collections.umm_json",
             query={key: value for key, value in query.items() if value is not None},
             pagination={"CMR-Search-After": search_after} if search_after else None,
         )
+        return result if full else cmr_items_view(result, cmr_collection_view)
 
     @mcp.tool
     async def cmr_search_granules(
@@ -318,12 +350,15 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
         temporal: str | None = None,
         page_size: int = 20,
         search_after: str | None = None,
+        full: bool = False,
     ) -> dict:
         """Find source files for a CMR collection concept ID.
 
         bbox is west, south, east, north in degrees. temporal is CMR's
         comma-separated ISO 8601 range. Reuse cmr-search-after from headers
-        with the same filters to retrieve the next page.
+        with the same filters to retrieve the next page. Each file is
+        summarized (time span, size, first data links); full=True returns
+        CMR's complete UMM-G records.
         """
         if not 1 <= page_size <= 2000:
             raise ToolError("CMR page_size must be between 1 and 2000.")
@@ -332,10 +367,11 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
             query["bounding_box"] = ",".join(map(str, _bbox(bbox)))
         if temporal:
             query["temporal"] = temporal
-        return await _request(
+        result = await _request(
             http, CMR, "/search/granules.umm_json", query=query,
             pagination={"CMR-Search-After": search_after} if search_after else None,
         )
+        return result if full else cmr_items_view(result, cmr_granule_view)
 
     @mcp.tool
     async def cmr_request(
@@ -346,6 +382,7 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
         accept: str | None = None,
         search_after: str | None = None,
         scroll_id: str | None = None,
+        full: bool = False,
     ) -> dict:
         """Call a documented CMR Search endpoint under /search/.
 
@@ -354,7 +391,8 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
         Use a list for repeated query/form fields; preserve CMR's exact field
         names, including brackets. Use body.json_body for JSON queries,
         body.text with a content type for AQL, or body.files for shapefiles.
-        The optional server EARTHDATA_TOKEN enables authorized metadata access.
+        The optional server NASA_EARTHDATA_TOKEN enables authorized metadata access.
+        Association lists come back as counts per type; full=True returns them.
         """
         decoded = _path(path)
         route = decoded.rstrip("/").split("/")
@@ -368,7 +406,10 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
             pagination["CMR-Search-After"] = search_after
         if scroll_id:
             pagination["CMR-Scroll-Id"] = scroll_id
-        return await _request(http, CMR, path, method, query, body, accept, pagination)
+        result = await _request(http, CMR, path, method, query, body, accept, pagination)
+        if not full and "data" in result:
+            result["data"] = count_associations(result["data"])
+        return result
 
 
 def _register_harmony(mcp: FastMCP, http: HTTPClient) -> None:
@@ -376,16 +417,20 @@ def _register_harmony(mcp: FastMCP, http: HTTPClient) -> None:
     @mcp.tool
     async def harmony_capabilities(
         collection: str, version: Literal[1, 2, 3] = 3,
+        variable_filter: str | None = None, full: bool = False,
     ) -> dict:
         """Get allowed subsetting, transformations, variables and formats for a dataset.
 
-        collection is a CMR collection concept ID or dataset short name.
+        collection is a CMR collection concept ID or dataset short name. Variables
+        are listed by name (first 100); variable_filter searches names and long
+        names and shows units. full=True returns every variable's metadata.
         """
         key = "collectionId" if re.fullmatch(r"C[0-9]+-.+", collection) else "shortName"
-        return await _request(
+        result = await _request(
             http, HARMONY, "/capabilities", query={key: collection, "version": version},
             accept="application/json",
         )
+        return result if full else harmony_capabilities_view(result, variable_filter)
 
     @mcp.tool
     async def harmony_submit_subset(
