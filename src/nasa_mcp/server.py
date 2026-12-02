@@ -69,7 +69,7 @@ mcp = FastMCP(
         "(DONKI/CNEOS accept the same format). Keyed NASA endpoints use the "
         "NASA_API_KEY env var, defaulting to the rate-limited DEMO_KEY. "
         "DONKI uses the public CCMC API and needs no key. Earthdata tools use "
-        "the EARTHDATA_TOKEN environment variable for authenticated requests."
+        "the NASA_EARTHDATA_TOKEN environment variable for authenticated requests."
     ),
     lifespan=_lifespan,
 )

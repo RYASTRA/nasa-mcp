@@ -121,7 +121,7 @@ def _redirect(response: httpx.Response, result: dict, token: str) -> dict:
     except httpx.InvalidURL:
         raise ToolError("NASA returned an invalid redirect.") from None
     if target.host == "urs.earthdata.nasa.gov":
-        raise ToolError("Earthdata Login is required. Set or renew EARTHDATA_TOKEN on the server.")
+        raise ToolError("Earthdata Login is required. Set or renew NASA_EARTHDATA_TOKEN on the server.")
     if target.scheme != "https" or target.username or target.password:
         raise ToolError("NASA returned an unexpected redirect.")
     location = str(target)
@@ -153,7 +153,7 @@ def _http_error(status: int, detail: str, token: str) -> ToolError:
         detail = detail.replace(token, "***")
     message = f"NASA Earthdata returned HTTP {status}. {detail.strip()}".rstrip()
     if status in {401, 403}:
-        message += " Check EARTHDATA_TOKEN and your NASA collection permissions."
+        message += " Check NASA_EARTHDATA_TOKEN and your NASA collection permissions."
     return ToolError(message)
 
 
@@ -211,9 +211,9 @@ async def _request(
     pagination: dict[str, str] | None = None,
     requires_login: bool = False,
 ) -> dict:
-    token = os.environ.get("EARTHDATA_TOKEN", "").strip()
+    token = os.environ.get("NASA_EARTHDATA_TOKEN", "").strip()
     if requires_login and not token:
-        raise ToolError("Set EARTHDATA_TOKEN on the server using an Earthdata Login bearer token.")
+        raise ToolError("Set NASA_EARTHDATA_TOKEN on the server using an Earthdata Login bearer token.")
     headers = dict(pagination or {})
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -354,7 +354,7 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
         Use a list for repeated query/form fields; preserve CMR's exact field
         names, including brackets. Use body.json_body for JSON queries,
         body.text with a content type for AQL, or body.files for shapefiles.
-        The optional server EARTHDATA_TOKEN enables authorized metadata access.
+        The optional server NASA_EARTHDATA_TOKEN enables authorized metadata access.
         """
         decoded = _path(path)
         route = decoded.rstrip("/").split("/")
