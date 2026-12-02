@@ -1,6 +1,6 @@
 # nasa-mcp
 
-A unified [MCP](https://modelcontextprotocol.io) server that exposes NASA's own APIs: 15 of the 16 in the [NASA API portal](https://api.nasa.gov) (all but the TLE API, which NASA lists but does not run) and two NASA Earthdata APIs, CMR Search and Harmony.
+A unified [MCP](https://modelcontextprotocol.io) server that exposes NASA's own APIs: 15 of the 16 in the [NASA API portal](https://api.nasa.gov) and two NASA Earthdata APIs, CMR Search and Harmony.
 
 Built with [FastMCP](https://gofastmcp.com) + httpx, and shipped as a Docker image so it runs with **nothing but Docker** on your machine — no Python, uv, or pyenv required.
 
