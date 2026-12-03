@@ -53,7 +53,7 @@ from nasa_mcp.compact import (
     techport_view,
 )
 from nasa_mcp.earthdata import register_earthdata
-from nasa_mcp.http_response import read_get
+from nasa_mcp.http_response import read_get, retry_after_seconds
 
 try:  # optional convenience: load NASA_API_KEY from a local .env if available
     from dotenv import load_dotenv
@@ -64,7 +64,7 @@ except ModuleNotFoundError:  # pragma: no cover - python-dotenv is optional
 
 NASA = "https://api.nasa.gov"
 DONKI = "https://ccmc.gsfc.nasa.gov/DONKI-API/get"
-NASA_KEY = os.environ.get("NASA_API_KEY", "DEMO_KEY")
+NASA_KEY = os.environ.get("NASA_API_KEY", "").strip() or "DEMO_KEY"
 
 
 @cache
@@ -84,7 +84,9 @@ async def _lifespan(*_args, **_kwargs):
         yield
     finally:
         if _http.cache_info().currsize:
-            await _http().aclose()
+            client = _http()
+            _http.cache_clear()
+            await client.aclose()
 
 
 mcp = FastMCP(
@@ -168,10 +170,10 @@ def _attempt_limit(exc: httpx.HTTPError | TimeoutError) -> int:
 
 
 def _retry_delay(
-    attempt: int, limit: int, started: float, timeout: float
+    attempt: int, limit: int, started: float, timeout: float, retry_after: float | None
 ) -> float | None:
     """Seconds to wait before the next try, or None when the call should give up."""
-    delay = _BACKOFF_BASE * 2 ** (attempt - 1)
+    delay = max(_BACKOFF_BASE * 2 ** (attempt - 1), retry_after or 0.0)
     if attempt >= limit or monotonic() - started + delay + timeout > _CALL_BUDGET:
         return None
     return delay
@@ -192,6 +194,7 @@ def _request_error(
     attempt: int,
     timeout: float,
     text: str,
+    retry_after: float | None,
 ) -> ToolError:
     """Say what failed and how often, without leaking the API key."""
     tries = f" after {attempt} attempts" if attempt > 1 else ""
@@ -200,6 +203,9 @@ def _request_error(
         message = f"{url} -> HTTP {exc.response.status_code}{tries}" + (
             f": {body}" if body else "."
         )
+        if retry_after:
+            when = f"in {retry_after:g} s" if retry_after != float("inf") else "later"
+            message += f" Upstream asks you to retry {when}."
     elif isinstance(exc, (httpx.TimeoutException, TimeoutError)):
         message = (
             f"{url} did not answer within {timeout:g} s{tries} ({type(exc).__name__}). "
@@ -254,10 +260,19 @@ async def _get(
             )
             response.raise_for_status()
         except (httpx.HTTPError, TimeoutError) as exc:
-            delay = _retry_delay(attempt, _attempt_limit(exc), started, timeout)
+            retry_after = None
+            if isinstance(exc, httpx.HTTPStatusError):
+                retry_after = (
+                    retry_after_seconds(exc.response)
+                    if exc.response.status_code in _RETRY_STATUSES
+                    else None
+                )
+            delay = _retry_delay(
+                attempt, _attempt_limit(exc), started, timeout, retry_after
+            )
             if delay is None:
                 raise _request_error(
-                    url, exc, attempt, min(timeout, _CALL_BUDGET), text
+                    url, exc, attempt, min(timeout, _CALL_BUDGET), text, retry_after
                 ) from None
             await asyncio.sleep(delay)
             continue

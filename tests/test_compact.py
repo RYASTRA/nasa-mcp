@@ -69,6 +69,16 @@ def test_long_strings_are_shortened_when_lists_are_not_enough():
     assert any("long text" in cut for cut in fitted["_truncated"]["trimmed"])
 
 
+def test_result_limit_accounts_for_serialized_cut_notes_and_preview():
+    value = {
+        f"{'Citation title ' * 75}{number}": ['"sample" ' * 200] * 3
+        for number in range(6)
+    }
+    fitted = compact.fit_to_limit(value, 2_000)
+    assert size(fitted) <= 2_000
+    assert fitted["_truncated"]["trimmed"]
+
+
 def test_lists_at_the_top_level_are_wrapped():
     fitted = compact.fit_to_limit(list(range(5_000)), 2_000)
     assert set(fitted) == {"_truncated", "items"} and fitted["items"][0] == 0

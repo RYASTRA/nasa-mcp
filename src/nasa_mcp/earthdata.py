@@ -154,6 +154,12 @@ def _transfer_link(result: dict, field: str, url: str) -> bool:
     return True
 
 
+def _redact_token(text: str, token: str) -> str:
+    if token:
+        return text.replace(quote(token, safe=""), "***").replace(token, "***")
+    return text
+
+
 def _redirect(response: httpx.Response, result: dict, token: str) -> dict:
     try:
         target = response.url.join(response.headers["location"])
@@ -170,9 +176,7 @@ def _redirect(response: httpx.Response, result: dict, token: str) -> dict:
         match = re.fullmatch(r"/jobs/([0-9a-fA-F-]+)", target.path)
         if match:
             result["data"] = {"jobID": match[1]}
-    if not _transfer_link(
-        result, "location", location.replace(token, "***") if token else location
-    ):
+    if not _transfer_link(result, "location", _redact_token(location, token)):
         result["truncated"] = True
         result["message"] = (
             "The redirect URL exceeds the MCP size limit. Open it through NASA Earthdata."
@@ -194,16 +198,11 @@ def _download_url(response: httpx.Response, token: str) -> str | None:
     ):
         return None
     location = str(url)
-    return (
-        None
-        if token and (token in location or quote(token, safe="") in location)
-        else location
-    )
+    return location if _redact_token(location, token) == location else None
 
 
 def _http_error(status: int, detail: str, token: str) -> ToolError:
-    if token:
-        detail = detail.replace(token, "***")
+    detail = _redact_token(detail, token)
     message = f"NASA Earthdata returned HTTP {status}. {detail.strip()}".rstrip()
     if status in {401, 403}:
         message += " Check NASA_EARTHDATA_TOKEN and your NASA collection permissions."
@@ -246,11 +245,16 @@ async def _response_data(response: httpx.Response, result: dict, token: str) -> 
     if not buffer:
         return result
     if not (is_json or is_text):
-        result["base64_data"] = base64.b64encode(buffer).decode("ascii")
+        if token and (
+            token.encode() in buffer or quote(token, safe="").encode() in buffer
+        ):
+            result["message"] = (
+                "The inline response contained sensitive data and was withheld."
+            )
+        else:
+            result["base64_data"] = base64.b64encode(buffer).decode("ascii")
         return result
-    text = buffer.decode(encoding, errors="replace")
-    if token:  # never hand the Earthdata Login token back in a result
-        text = text.replace(token, "***")
+    text = _redact_token(buffer.decode(encoding, errors="replace"), token)
     if is_json:
         try:
             result["data"] = json.loads(text)
@@ -269,8 +273,7 @@ def _transport_error(
         reason = f"no answer within {_TIMEOUT:g} s"
     else:
         reason = f"{type(exc).__name__}: {exc}".rstrip(": ")
-    if token:
-        reason = reason.replace(token, "***")
+    reason = _redact_token(reason, token)
     message = f"Could not complete the Earthdata request ({reason})."
     if origin == HARMONY and _HARMONY_JOB_PATHS.search(unquote(path)):
         message += (
@@ -278,6 +281,30 @@ def _transport_error(
             f"({HARMONY}/workflow-ui) before trying again."
         )
     return ToolError(message)
+
+
+def _complete_harmony_job_page(result: dict) -> dict:
+    """Keep job links and paging metadata together, or withhold the whole page."""
+    limit = result_limit()
+    if not result.get("truncated") and len(to_json(result)) <= limit:
+        return result
+    fallback = {
+        "status_code": result["status_code"],
+        "headers": {},
+        "truncated": True,
+        "message": (
+            "The Harmony job page exceeded the MCP size limit. Restart at page=1 "
+            "with a smaller limit and use that limit on subsequent pages. "
+            "If even limit=1 is too large, open the job in the Harmony Workflow UI."
+        ),
+    }
+    if isinstance(data := result.get("data"), dict):
+        status = {
+            name: data[name] for name in ("jobID", "status", "progress") if name in data
+        }
+        if status and len(to_json({**fallback, "data": status})) <= limit:
+            fallback["data"] = status
+    return fallback
 
 
 async def _request(
@@ -297,6 +324,7 @@ async def _request(
             "Set NASA_EARTHDATA_TOKEN on the server using an Earthdata Login bearer token."
         )
     headers = dict(pagination or {})
+    headers["Accept-Encoding"] = "identity"
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if accept:
@@ -321,14 +349,21 @@ async def _request(
             result = {
                 "status_code": response.status_code,
                 "headers": {
-                    name: value
+                    name: _redact_token(value, token)
                     for name, value in response.headers.items()
                     if name in _RESPONSE_HEADERS
                 },
             }
             if response.has_redirect_location:
                 return _redirect(response, result, token)
-            return await _response_data(response, result, token)
+            result = await _response_data(response, result, token)
+            if (
+                origin == HARMONY
+                and method == "GET"
+                and re.fullmatch(r"/jobs/[^/]+/?", response.url.path)
+            ):
+                return _complete_harmony_job_page(result)
+            return result
     except (httpx.HTTPError, TimeoutError) as exc:
         raise _transport_error(exc, origin, token, path) from None
 
@@ -600,10 +635,15 @@ def _register_harmony(mcp: FastMCP, http: HTTPClient) -> None:
         return await _request(http, HARMONY, path, query=query, requires_login=True)
 
     @mcp.tool
-    async def harmony_job_status(job_id: str, page: int | None = None) -> dict:
+    async def harmony_job_status(
+        job_id: str, page: int | None = None, limit: int | None = None
+    ) -> dict:
         """Get a Harmony job's progress, status, and result links.
 
-        Pass the job ID from submission. Paginate large result lists with page.
+        Pass the job ID from submission. Use page (starting at 1) and limit
+        (1–2000 output links per page) to retrieve large result lists.
+        Keep the same limit across pages. If a page is too large, restart
+        from page 1 with a smaller limit.
         """
         try:
             job_id = str(UUID(job_id))
@@ -611,11 +651,20 @@ def _register_harmony(mcp: FastMCP, http: HTTPClient) -> None:
             raise ToolError(
                 "Use the UUID returned by Harmony for the job ID."
             ) from None
+        if page is not None and page < 1:
+            raise ToolError("Harmony page must be 1 or more.")
+        if limit is not None and not 1 <= limit <= 2000:
+            raise ToolError("Harmony limit must be between 1 and 2000.")
+        query: Parameters = {
+            key: value
+            for key, value in (("page", page), ("limit", limit))
+            if value is not None
+        }
         return await _request(
             http,
             HARMONY,
             f"/jobs/{job_id}",
-            query={"page": page} if page is not None else None,
+            query=query or None,
             accept="application/json",
             requires_login=True,
         )

@@ -23,6 +23,7 @@ EMPTY_NOTE = (
 )
 _MIN_RESULT_LIMIT = 2_000
 _NOTE_ROOM = 800
+_CUT_PATH_LIMIT = 64
 
 
 def result_limit() -> int:
@@ -55,8 +56,10 @@ def _trim_lists(value: Any, budget: int) -> tuple[int, dict[str, list[int]]]:
     trimmed: dict[str, list[int]] = {}
     size = len(to_json(value))
     for _ in range(64):
+        if size <= budget:
+            break
         candidates = [entry for entry in _lists(value) if len(entry[2]) > 1]
-        if size <= budget or not candidates:
+        if not candidates:
             break
         list_size, path, items = max(candidates, key=lambda entry: entry[0])
         excess = size - budget
@@ -81,6 +84,24 @@ def _shorten_strings(value: Any, max_chars: int) -> Any:
     return value
 
 
+def _truncated_preview(value: Any, note: dict, limit: int) -> Any:
+    """Fit the notice and any preview after accounting for JSON escaping."""
+    fallback = {"_truncated": note}
+    if len(to_json(fallback)) > limit:
+        note.pop("trimmed")
+        if len(to_json(fallback)) > limit:
+            marker = {"_truncated": True}
+            return marker if len(to_json(marker)) <= limit else {}
+    preview = {**fallback, "preview": ""}
+    # Quotes and backslashes may double in size when escaped again for the preview.
+    preview_room = (limit - len(to_json(preview))) // 2
+    if preview_room > 0:
+        preview["preview"] = to_json(value)[:preview_room]
+        if len(to_json(preview)) <= limit:
+            return preview
+    return fallback
+
+
 def fit_to_limit(value: Any, limit: int) -> Any:
     """Return value if its JSON fits in limit characters, else a trimmed copy.
 
@@ -88,6 +109,8 @@ def fit_to_limit(value: Any, limit: int) -> Any:
     then long strings are shortened. The copy starts with a ``_truncated`` note
     that says what was cut.
     """
+    if limit < 2:
+        raise ValueError("The result limit must allow a JSON object.")
     original = len(to_json(value))
     if original <= limit:
         return value
@@ -95,8 +118,9 @@ def fit_to_limit(value: Any, limit: int) -> Any:
     value = copy.deepcopy(value)
     size, trimmed = _trim_lists(value, budget)
     cuts = [
-        f"{path}: showing {kept:,} of {total:,}"
-        for path, (total, kept) in trimmed.items()
+        f"{path[:_CUT_PATH_LIMIT]}{'…' if len(path) > _CUT_PATH_LIMIT else ''}: "
+        f"showing {kept:,} of {total:,}"
+        for path, (total, kept) in list(trimmed.items())[:6]
     ]
     shortened = 0
     for max_chars in (2_000, 500, 120):
@@ -109,15 +133,18 @@ def fit_to_limit(value: Any, limit: int) -> Any:
         cuts.append(f"long text: cut to {shortened:,} characters")
     note = {
         "reason": f"This result was {original:,} characters, over the {limit:,} limit.",
-        "trimmed": cuts[:6],
+        "trimmed": cuts,
         "hint": NARROW_HINT,
     }
-    if size > budget:
-        return {"_truncated": note, "preview": to_json(value)[: budget // 2]}
-    if isinstance(value, dict):
-        value.pop("_truncated", None)
-        return {"_truncated": note, **value}
-    return {"_truncated": note, "items": value}
+    if size <= budget:
+        if isinstance(value, dict):
+            value.pop("_truncated", None)
+            fitted = {"_truncated": note, **value}
+        else:
+            fitted = {"_truncated": note, "items": value}
+        if len(to_json(fitted)) <= limit:
+            return fitted
+    return _truncated_preview(value, note, limit)
 
 
 def limit_result(result: ToolResult, limit: int) -> ToolResult:

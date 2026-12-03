@@ -1,6 +1,8 @@
 """Retries stay quick, and failures say what went wrong."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 
 import httpx
 import pytest
@@ -71,6 +73,37 @@ def test_transient_errors_are_retried(monkeypatch):
 
     assert fetch(monkeypatch, handler, lambda: server._get(URL)) == {"ok": True}
     assert len(seen) == 3
+
+
+def test_retry_after_delays_the_next_attempt(monkeypatch):
+    clock = Clock()
+    attempts = []
+
+    async def sleep(seconds):
+        clock.now += seconds
+
+    def handler(_request):
+        attempts.append(clock.now)
+        if len(attempts) == 1:
+            return httpx.Response(429, headers={"Retry-After": "5"})
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(server.asyncio, "sleep", sleep)
+    assert fetch(monkeypatch, handler, lambda: server._get(URL), clock) == {"ok": True}
+    assert attempts == [0.0, 5.0]
+
+
+def test_retry_after_beyond_the_budget_surfaces_the_rate_limit(monkeypatch):
+    retry_at = format_datetime(datetime.now(UTC) + timedelta(days=1), usegmt=True)
+    attempts = []
+
+    def handler(request):
+        attempts.append(request)
+        return httpx.Response(429, headers={"Retry-After": retry_at})
+
+    with pytest.raises(ToolError, match=r"HTTP 429.*Upstream asks you to retry in"):
+        fetch(monkeypatch, handler, lambda: server._get(URL))
+    assert len(attempts) == 1
 
 
 def test_persistent_errors_say_how_often_they_were_tried(monkeypatch):
@@ -207,6 +240,38 @@ def test_stream_stops_at_the_response_byte_budget(monkeypatch):
     with pytest.raises(ToolError, match="response exceeded 16,384 bytes"):
         fetch(monkeypatch, handler, lambda: server._get(URL))
     assert events == [1, 2, "closed"]
+
+
+def test_nonidentity_response_is_closed_before_reading(monkeypatch):
+    events = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            events.append("read")
+            yield b""
+
+        async def aclose(self):
+            events.append("closed")
+
+    def handler(request):
+        assert request.headers["Accept-Encoding"] == "identity"
+        return httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=Body())
+
+    with pytest.raises(ToolError, match="did not honor Accept-Encoding"):
+        fetch(monkeypatch, handler, lambda: server._get(URL))
+    assert events == ["closed"]
+
+
+def test_server_lifespan_clears_the_http_client_cache():
+    async def run():
+        async with server._lifespan():
+            first = server._http()
+        assert first.is_closed
+        async with server._lifespan():
+            assert server._http() is not first
+            assert not server._http().is_closed
+
+    asyncio.run(run())
 
 
 def test_redirect_bodies_are_closed_without_buffering(monkeypatch):

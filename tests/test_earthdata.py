@@ -218,6 +218,50 @@ def test_harmony_job_returns_id_without_following_redirect(monkeypatch):
     assert requests[1].url.path == f"/jobs/{JOB_ID}"
 
 
+@pytest.mark.parametrize("upstream_limit", [1_000, 2_000_000])
+def test_harmony_job_pages_keep_all_links_or_withhold_the_page(
+    monkeypatch, upstream_limit
+):
+    monkeypatch.setenv("NASA_EARTHDATA_TOKEN", "test-token")
+    monkeypatch.setenv("NASA_MCP_MAX_RESULT_CHARS", "2000")
+    monkeypatch.setattr(earthdata, "_RESPONSE_LIMIT", upstream_limit)
+    path = f"/jobs/{JOB_ID}"
+    links = [
+        {"rel": "data", "href": f"https://example.com/{number}.h5?sig={'a' * 340}"}
+        for number in range(8)
+    ]
+    next_link = {"rel": "next", "href": f"{earthdata.HARMONY}{path}?page=2&limit=1"}
+
+    def handler(request):
+        assert request.headers["Accept-Encoding"] == "identity"
+        assert request.url.params["page"] == "1"
+        count = int(request.url.params.get("limit", "8"))
+        return httpx.Response(
+            200,
+            json={
+                "jobID": JOB_ID,
+                "status": "successful",
+                "links": [*links[:count], next_link],
+            },
+            headers={"Link": f'<{next_link["href"]}>; rel="next"'},
+        )
+
+    oversized, advanced, complete = call_tools(
+        handler,
+        ("harmony_job_status", {"job_id": JOB_ID, "page": 1}),
+        ("harmony_request", {"path": path, "query": {"page": 1}}),
+        ("harmony_job_status", {"job_id": JOB_ID, "page": 1, "limit": 1}),
+    )
+    for result in (oversized, advanced):
+        payload = result.structured_content
+        assert payload["truncated"] is True
+        assert (
+            "links" not in payload.get("data", {}) and "link" not in payload["headers"]
+        )
+        assert "page=1" in payload["message"] and "smaller limit" in payload["message"]
+    assert complete.structured_content["data"]["links"] == [links[0], next_link]
+
+
 def test_cmr_post_json_and_multipart(monkeypatch):
     monkeypatch.setenv("NASA_EARTHDATA_TOKEN", "test-token")
     requests = []

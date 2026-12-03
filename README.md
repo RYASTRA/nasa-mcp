@@ -43,7 +43,7 @@ That produces a local image named `nasa-mcp`. Everything below uses it. Because 
 
 ## API key
 
-Keyed NASA endpoints (APOD, NeoWs, EPIC, TechPort, TechTransfer) read your key from the `NASA_API_KEY` environment variable and fall back to `DEMO_KEY` if it's unset. `DEMO_KEY` is heavily rate-limited (30 req/hr, 50 req/day), so get a free key in seconds at <https://api.nasa.gov>.
+Keyed NASA endpoints (APOD, NeoWs, EPIC, TechPort, TechTransfer) read your key from the `NASA_API_KEY` environment variable and fall back to `DEMO_KEY` when it is unset or blank. `DEMO_KEY` is heavily rate-limited (30 req/hr, 50 req/day), so get a free key in seconds at <https://api.nasa.gov>.
 
 DONKI uses the public `https://ccmc.gsfc.nasa.gov/DONKI-API/get/` endpoint and needs no API key. This replaces the retired DONKI route following [NASA's September 30, 2026 migration](https://ccmc.gsfc.nasa.gov/news/major-updates/). Its service options and parameters are unchanged.
 
@@ -63,7 +63,7 @@ Public CMR searches work without a token. For Harmony processing and authorized 
 
 1. Search collections by short name, for example `GEDI02_A` version `002`, `ATL03`, or `ATL08`. Use the collection concept ID with `cmr_search_granules` to look up source files for an area and time range. The `cmr-search-after` response header can be passed as `search_after` on the next page with the same filters. [CMR Search documentation](https://cmr.earthdata.nasa.gov/search/site/docs/search/api.html)
 2. Call `harmony_capabilities` with the collection ID to see its supported filters, formats, and variables. For a first subset, pass the ID, a bounding box in west, south, east, north order, and a date range to `harmony_submit_subset`. Pass `max_results: 1` to limit an initial request to one input file. Harmony currently fails to make GEDI L4A NetCDF files with a bounding box or date filter, so for GEDI L4A leave the output format unset or use `application/x-hdf` (HDF5). [Harmony capabilities and Coverages API](https://harmony.earthdata.nasa.gov/docs)
-3. Pass the returned `data.jobID` to `harmony_job_status` and use the result links from the finished job. Harmony controls the output formats and expiry. [Harmony Jobs API](https://harmony.earthdata.nasa.gov/docs#monitoring-jobs-with-the-jobs-api-and-the-workflow-ui)
+3. Pass the returned `data.jobID` to `harmony_job_status` and use the result links from the finished job. For large jobs, start at `page: 1` with a small `limit` and keep that limit across pages. If the response says `truncated: true`, restart at the first page with a smaller limit. Harmony controls the output formats and expiry. [Harmony Jobs API](https://harmony.earthdata.nasa.gov/docs#monitoring-jobs-with-the-jobs-api-and-the-workflow-ui)
 
 ### Advanced Earthdata requests
 

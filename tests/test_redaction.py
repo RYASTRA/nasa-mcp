@@ -98,6 +98,42 @@ def test_earthdata_text_results_hide_the_token(monkeypatch):
     assert result.structured_content["text"] == "<p>signed in with ***</p>"
 
 
+def test_earthdata_redacts_header_values_and_keeps_signed_links(monkeypatch):
+    signed_link = '<https://example.com/sample.h5?signature=example>; rel="data"'
+
+    def handler(_request):
+        return httpx.Response(
+            200,
+            headers={
+                "Content-Disposition": f"attachment; filename={TOKEN}",
+                "Link": signed_link,
+            },
+            json={"ok": True},
+        )
+
+    result = earthdata_call(monkeypatch, handler, "harmony_request", {"path": "/docs"})
+    assert (
+        result.structured_content["headers"]["content-disposition"]
+        == "attachment; filename=***"
+    )
+    assert result.structured_content["headers"]["link"] == signed_link
+    assert TOKEN not in result.content[0].text
+
+
+def test_earthdata_withholds_sensitive_inline_bytes(monkeypatch):
+    def handler(_request):
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/octet-stream"},
+            content=TOKEN.encode(),
+        )
+
+    result = earthdata_call(monkeypatch, handler, "harmony_request", {"path": "/docs"})
+    assert not result.is_error
+    assert "base64_data" not in result.structured_content
+    assert "withheld" in result.structured_content["message"]
+
+
 def test_earthdata_transport_errors_hide_the_token(monkeypatch):
     def handler(request):
         raise httpx.ConnectError(f"refused for Bearer {TOKEN}", request=request)
