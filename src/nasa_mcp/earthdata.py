@@ -49,6 +49,8 @@ _HARMONY_USER_ROUTES = re.compile(
     r"|service-results/.+|service-image-tag(?:/.+)?|docs(?:/.*)?|schemas/.*|workflow-ui"
     r"|(?:[^/]+/)?ogc-api-coverages(?:/.*)?|ogc-api-edr(?:/.*)?|[^/]+/wms)/?"
 )
+# Requests that can start a Harmony job: Coverages, EDR and WMS transformations.
+_HARMONY_JOB_PATHS = re.compile(r"/ogc-api-(?:coverages|edr)(?:/|$)|/wms/?$")
 
 Value = str | int | float | bool
 Parameters = dict[str, Value | list[Value]]
@@ -215,7 +217,7 @@ async def _response_data(response: httpx.Response, result: dict, token: str) -> 
     return result
 
 
-def _transport_error(exc: httpx.HTTPError, origin: str, token: str) -> ToolError:
+def _transport_error(exc: httpx.HTTPError, origin: str, token: str, path: str = "") -> ToolError:
     """Say why an Earthdata request failed, without retrying or leaking the token."""
     if isinstance(exc, httpx.TimeoutException):
         reason = f"no answer within {_TIMEOUT:g} s"
@@ -224,8 +226,11 @@ def _transport_error(exc: httpx.HTTPError, origin: str, token: str) -> ToolError
     if token:
         reason = reason.replace(token, "***")
     message = f"Could not complete the Earthdata request ({reason})."
-    if origin == HARMONY:
-        message += " If it started a Harmony job, check the jobs list before trying again."
+    if origin == HARMONY and _HARMONY_JOB_PATHS.search(unquote(path)):
+        message += (
+            " If it started a Harmony job, check the Workflow UI "
+            f"({HARMONY}/workflow-ui) before trying again."
+        )
     return ToolError(message)
 
 
@@ -270,7 +275,7 @@ async def _request(
                 return _redirect(response, result, token)
             return await _response_data(response, result, token)
     except httpx.HTTPError as exc:
-        raise _transport_error(exc, origin, token) from None
+        raise _transport_error(exc, origin, token, path) from None
 
 
 def _bbox(bbox: BBox) -> BBox:
@@ -448,7 +453,10 @@ def _register_harmony(mcp: FastMCP, http: HTTPClient) -> None:
         Use CMR's collection concept ID or short name. bbox is west, south,
         east, north. Dates are inclusive UTC dates or ISO 8601 timestamps.
         max_results limits input granules when set. Check harmony_capabilities
-        first. For polygon uploads and advanced options, use harmony_request.
+        first. Harmony currently fails to make GEDI L4A NetCDF files with a
+        bounding box or date filter, so for GEDI L4A leave output_format unset
+        or use application/x-hdf (HDF5). For polygon uploads and advanced
+        options, use harmony_request.
         """
         if not (bbox is not None or start or end or granule_id or max_results):
             raise ToolError("Specify a bounding box, time range, granule ID, or input limit.")
@@ -461,7 +469,7 @@ def _register_harmony(mcp: FastMCP, http: HTTPClient) -> None:
         if axes:
             query["subset"] = axes
         if variables:
-            query["variable"] = ",".join(variables)
+            query["variable"] = list(variables)  # one parameter per variable
         if granule_id:
             query["granuleId"] = granule_id
         if output_format:
@@ -503,11 +511,15 @@ def _register_harmony(mcp: FastMCP, http: HTTPClient) -> None:
         """Call Harmony's documented consumer APIs with their original options.
 
         Covers OGC Coverages, EDR, WMS, capabilities, jobs and controls,
-        bulk status, steps, labels, STAC, and S3 staging. Use a list for
-        repeated parameters and body.files with field=shapefile for uploads.
-        Use forceAsync=true on transformation requests to get a job ID and
-        staged result links. /cloud-access returns temporary S3 credentials
-        to the caller. The server uses its configured Earthdata Login token.
+        bulk status, steps, labels, STAC, and S3 staging. path starts with /,
+        e.g. /capabilities or /jobs/<job ID>; pass query parameters in query,
+        using a list for repeated ones. To upload a polygon, send body.files
+        with field=shapefile and content_type application/geo+json (GeoJSON),
+        application/vnd.google-earth.kml+xml (KML) or application/shapefile+zip
+        (zipped shapefile). Use forceAsync=true on transformation requests to
+        get a job ID and staged result links. /cloud-access returns temporary
+        S3 credentials to the caller. The server uses its configured Earthdata
+        Login token.
         """
         decoded = _path(path)
         if (decoded != "/" and not _HARMONY_USER_ROUTES.fullmatch(decoded)) or (

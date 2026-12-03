@@ -455,6 +455,103 @@ def osdr_view(data: Any) -> Any:
     }
 
 
+OSDR = "https://osdr.nasa.gov"
+_SPACED = re.compile(r"\s{2,}")
+
+
+def _osdr_values(value: Any) -> Any:
+    """OSDR search joins several values with runs of spaces; split them into a list."""
+    if not isinstance(value, str):
+        return value
+    parts = _SPACED.split(value.strip())
+    return parts[0] if len(parts) == 1 else parts
+
+
+def _epoch_date(value: Any) -> str | None:
+    """OSDR search gives release dates as epoch seconds, or zeros when unknown."""
+    seconds = _float(value, 0)
+    if seconds <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(seconds, timezone.utc).date().isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def osdr_search_view(data: Any) -> Any:
+    """OSDR search hits as studies: accession, title, organism, assay and a link."""
+    hits = data.get("hits") if isinstance(data, dict) else None
+    if not isinstance(hits, dict) or not isinstance(hits.get("hits"), list):
+        return data
+    results = []
+    for hit in hits["hits"]:
+        study = hit.get("_source") if isinstance(hit, dict) else None
+        if not isinstance(study, dict):
+            continue
+        accession = study.get("Accession")
+        mission = study.get("Mission")
+        nasa = study.get("Data Source Type") == "cgene"
+        results.append(_drop_empty({
+            "accession": accession,
+            "title": plain_text(study.get("Study Title"), 300),
+            "source": study.get("Data Source Type"),
+            "organism": _osdr_values(study.get("organism")),
+            "project_type": study.get("Project Type"),
+            "mission": mission.get("Name") if isinstance(mission, dict) else mission,
+            "assay": _osdr_values(study.get("Study Assay Technology Type")),
+            "factors": _osdr_values(study.get("Study Factor Name")),
+            "release_date": _epoch_date(study.get("Study Public Release Date")),
+            "description": plain_text(study.get("Study Description"), 300),
+            "url": f"{OSDR}/bio/repo/data/studies/{accession}" if nasa and accession else None,
+        }))
+    total = hits.get("total")
+    if isinstance(total, dict):  # newer Elasticsearch versions wrap the count
+        total = total.get("value")
+    return {"total": total, "shown": len(results), "results": results}
+
+
+def _osdr_file(entry: dict) -> dict:
+    url = entry.get("remote_url")
+    if isinstance(url, str) and url.startswith("/"):
+        url = OSDR + url  # OSDR lists download paths relative to its own site
+    return _drop_empty({
+        "name": entry.get("file_name"),
+        "bytes": entry.get("file_size"),
+        "category": entry.get("category"),
+        "subcategory": entry.get("subcategory"),
+        "folder": entry.get("subdirectory"),
+        "url": url,
+        "restricted": True if entry.get("restricted") else None,
+    })
+
+
+def osdr_files_view(data: Any, limit: int) -> Any:
+    """Each study's file count, files per category, and up to limit files with links."""
+    studies = data.get("studies") if isinstance(data, dict) else None
+    if not isinstance(studies, dict):
+        return data
+    view = {}
+    for accession, study in studies.items():
+        listing = study.get("study_files") if isinstance(study, dict) else None
+        files = [item for item in listing or [] if isinstance(item, dict)]
+        categories: dict[str, int] = {}
+        for item in files:
+            category = item.get("category") or "Other"
+            categories[category] = categories.get(category, 0) + 1
+        shown = files[:limit] if limit > 0 else files
+        count = study.get("file_count") if isinstance(study, dict) else None
+        view[accession] = {
+            "file_count": count if isinstance(count, int) else len(files),
+            "shown": len(shown),
+            "categories": categories,
+            "files": [_osdr_file(item) for item in shown],
+        }
+    result: dict[str, Any] = {"studies": view}
+    if any(study["shown"] < study["file_count"] for study in view.values()):
+        result["more"] = "limit=0 lists every file; full=True returns OSDR's raw listing."
+    return result
+
+
 # --------------------------------------------------------------------------- #
 # TechPort
 # --------------------------------------------------------------------------- #
@@ -560,6 +657,101 @@ def ssc_view(data: Any, search: str | None = None) -> Any:
         needle = search.lower()
         rows = [row for row in rows if needle in f"{row['id']} {row['name']}".lower()]
     return {"count": len(observatories), "matching": len(rows), "observatories": rows}
+
+
+# --------------------------------------------------------------------------- #
+# EONET and EPIC
+# --------------------------------------------------------------------------- #
+EPIC_ARCHIVE = "https://epic.gsfc.nasa.gov/archive"
+
+
+def _eonet_event(event: dict) -> dict:
+    points = [point for point in event.get("geometry") or [] if isinstance(point, dict)]
+    points.sort(key=lambda point: str(point.get("date") or ""))
+    latest = points[-1] if points else {}
+    magnitude = latest.get("magnitudeValue")
+    if isinstance(magnitude, (int, float)):
+        magnitude = f"{magnitude:g} {latest.get('magnitudeUnit') or ''}".strip()
+    return _drop_empty({
+        "id": event.get("id"),
+        "title": event.get("title"),
+        "description": plain_text(event.get("description"), 300),
+        "categories": [
+            item.get("title") for item in event.get("categories") or [] if isinstance(item, dict)
+        ],
+        "closed": event.get("closed"),
+        "sources": [
+            _drop_empty({"id": item.get("id"), "url": item.get("url")})
+            for item in event.get("sources") or [] if isinstance(item, dict)
+        ],
+        "first_date": points[0].get("date") if points else None,
+        "latest": _drop_empty({
+            "date": latest.get("date"),
+            "type": latest.get("type"),
+            "coordinates": latest.get("coordinates"),
+            "magnitude": magnitude,
+        }),
+        "positions": len(points),
+    })
+
+
+def eonet_view(data: Any) -> Any:
+    """EONET events with their latest position instead of every recorded one."""
+    events = data.get("events") if isinstance(data, dict) else None
+    if not isinstance(events, list):
+        return data
+    return {
+        "count": len(events),
+        "events": [_eonet_event(event) for event in events if isinstance(event, dict)],
+        "more": "full=True returns every recorded position.",
+    }
+
+
+def _epic_image(item: dict, collection: str) -> dict:
+    name = item.get("image")
+    taken = str(item.get("date") or "")
+    centre = item.get("centroid_coordinates")
+    centre = centre if isinstance(centre, dict) else {}
+    folder = f"{EPIC_ARCHIVE}/{collection}/{taken[:10].replace('-', '/')}"
+    linked = bool(name) and len(taken) >= 10
+    return _drop_empty({
+        "time": taken,
+        "centroid": _drop_empty({
+            "lat": _round(centre.get("lat"), 2), "lon": _round(centre.get("lon"), 2),
+        }),
+        "jpg": f"{folder}/jpg/{name}.jpg" if linked else None,
+        "png": f"{folder}/png/{name}.png" if linked else None,
+    })
+
+
+def epic_view(data: Any, collection: str) -> Any:
+    """EPIC images: when each was taken, the point below its centre, and image links."""
+    if not isinstance(data, list) or not data:
+        return data  # an empty day keeps the server's "No results" note
+    items = [item for item in data if isinstance(item, dict)]
+    captions = {item.get("caption") for item in items}
+    return _drop_empty({
+        "collection": collection,
+        "count": len(items),
+        "caption": captions.pop() if len(captions) == 1 else None,
+        "images": [_epic_image(item, collection) for item in items],
+    })
+
+
+def epic_dates_view(data: Any, collection: str, recent: int = 30) -> Any:
+    """How many days EPIC has images for, the first and last, and the latest few."""
+    if not isinstance(data, list):
+        return data
+    values = [item.get("date") if isinstance(item, dict) else item for item in data]
+    dates = sorted({str(value)[:10] for value in values if value}, reverse=True)
+    return {
+        "collection": collection,
+        "count": len(dates),
+        "newest": dates[0] if dates else None,
+        "oldest": dates[-1] if dates else None,
+        "recent": dates[:recent],
+        "more": "Pass a date to epic for that day's images; full=True lists every date.",
+    }
 
 
 # --------------------------------------------------------------------------- #

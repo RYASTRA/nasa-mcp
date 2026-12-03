@@ -1,12 +1,12 @@
 # nasa-mcp
 
-A unified [MCP](https://modelcontextprotocol.io) server that exposes NASA's own APIs: 15 of the 16 in the [NASA API portal](https://api.nasa.gov) (all but the TLE API, which NASA lists but does not run) and two NASA Earthdata APIs, CMR Search and Harmony.
+A unified [MCP](https://modelcontextprotocol.io) server that exposes the 16 APIs in the [NASA API portal](https://api.nasa.gov) and two NASA Earthdata APIs, CMR Search and Harmony.
 
 Built with [FastMCP](https://gofastmcp.com) + httpx, and shipped as a Docker image so it runs with **nothing but Docker** on your machine — no Python, uv, or pyenv required.
 
 ## What's covered
 
-31 tools across 17 APIs:
+33 tools across 18 APIs:
 
 | API | Tools |
 |-----|-------|
@@ -26,6 +26,7 @@ Built with [FastMCP](https://gofastmcp.com) + httpx, and shipped as a Docker ima
 | SSD/CNEOS | `ssd_close_approaches`, `ssd_fireballs`, `ssd_sentry` |
 | TechPort | `techport_projects`, `techport_project` |
 | TechTransfer | `tech_transfer` |
+| TLE | `tle_search`, `tle_get` |
 | Vesta/Moon/Mars Trek | `trek_tile_url` (WMTS tile-URL builder) |
 
 Per-API parameter reference lives in [`docs/`](docs/).
@@ -52,7 +53,7 @@ You pass the key into the container at runtime with `-e` — it is never baked i
 docker run --rm -i -e NASA_API_KEY=your_key_here nasa-mcp
 ```
 
-The NASA services outside api.nasa.gov (EONET, Exoplanet Archive, Mars weather, NIVL, OSDR, SSC, SSD/CNEOS, TechTransfer, GIBS, Trek) need no key. `mars_weather` pulls Curiosity's live REMS feed from `mars.nasa.gov`, which is keyless.
+The services outside api.nasa.gov (EONET, Exoplanet Archive, Mars weather, NIVL, OSDR, SSC, SSD/CNEOS, TechTransfer, TLE, GIBS, Trek) need no key. `mars_weather` pulls Curiosity's live REMS feed from `mars.nasa.gov`, which is keyless.
 
 > **Security note:** the key lives only in your `docker run -e` flag or your MCP client config — never commit it. `.dockerignore` keeps `.env` out of the build context (so it can't be baked into the image) and `.gitignore` excludes `.env` from version control.
 
@@ -61,7 +62,7 @@ The NASA services outside api.nasa.gov (EONET, Exoplanet Archive, Mars weather, 
 Public CMR searches work without a token. For Harmony processing and authorized CMR metadata, generate a bearer token from your [Earthdata Login profile](https://urs.earthdata.nasa.gov/) and set `NASA_EARTHDATA_TOKEN` in the server environment. With Docker, pass an existing environment variable with `-e NASA_EARTHDATA_TOKEN` or use `--env-file .env` with a local copy of `.env.example`. Use the same flags in your MCP client's Docker arguments.
 
 1. Search collections by short name, for example `GEDI02_A` version `002`, `ATL03`, or `ATL08`. Use the collection concept ID with `cmr_search_granules` to look up source files for an area and time range. The `cmr-search-after` response header can be passed as `search_after` on the next page with the same filters. [CMR Search documentation](https://cmr.earthdata.nasa.gov/search/site/docs/search/api.html)
-2. Call `harmony_capabilities` with the collection ID to see its supported filters, formats, and variables. For a first subset, pass the ID, a bounding box in west, south, east, north order, and a date range to `harmony_submit_subset`. Pass `max_results: 1` to limit an initial request to one input file. [Harmony capabilities and Coverages API](https://harmony.earthdata.nasa.gov/docs)
+2. Call `harmony_capabilities` with the collection ID to see its supported filters, formats, and variables. For a first subset, pass the ID, a bounding box in west, south, east, north order, and a date range to `harmony_submit_subset`. Pass `max_results: 1` to limit an initial request to one input file. Harmony currently fails to make GEDI L4A NetCDF files with a bounding box or date filter, so for GEDI L4A leave the output format unset or use `application/x-hdf` (HDF5). [Harmony capabilities and Coverages API](https://harmony.earthdata.nasa.gov/docs)
 3. Pass the returned `data.jobID` to `harmony_job_status` and use the result links from the finished job. Harmony controls the output formats and expiry. [Harmony Jobs API](https://harmony.earthdata.nasa.gov/docs#monitoring-jobs-with-the-jobs-api-and-the-workflow-ui)
 
 ### Advanced Earthdata requests
@@ -70,7 +71,7 @@ Public CMR searches work without a token. For Harmony processing and authorized 
 
 `harmony_request` accepts Harmony's OGC Coverages, EDR, and WMS paths, plus job listing, bulk status, steps, pause, resume, cancel, preview control, labels, STAC, and S3 staging endpoints. For most transformations set `forceAsync: true` to get staged files through the Jobs API. `/cloud-access` returns temporary AWS credentials in the tool response. NASA controls access to restricted operations on both APIs. [Harmony API reference](https://harmony.earthdata.nasa.gov/docs)
 
-Both tools accept exact upstream parameter names in `query`. Use arrays for repeated parameters. For multipart uploads, use `body.files` entries with `field`, `filename`, `content_type`, and `base64_data`, and optionally `body.form` for other fields. Set `field` to `shapefile` for CMR and Harmony Coverages uploads. Responses include `status_code`, selected `headers`, and JSON in `data`, textual results in `text`, small binary results in `base64_data`, or a redirect in `location`. Large Harmony WMS images and existing staged files can return a direct `download_url`. For other oversized responses, narrow the search or request asynchronous processing for staged file links.
+Both tools take a `path` starting with `/` (for example `/search/granules.json` or `/jobs/<job ID>`) and exact upstream parameter names in `query`. Use arrays for repeated parameters. For multipart uploads, use `body.files` entries with `field`, `filename`, `content_type`, and `base64_data`, and optionally `body.form` for other fields. Set `field` to `shapefile` for CMR and Harmony Coverages uploads. Harmony takes `application/geo+json` (GeoJSON), `application/vnd.google-earth.kml+xml` (KML), or `application/shapefile+zip` (zipped shapefile) as the file's `content_type`. Responses include `status_code`, selected `headers`, and JSON in `data`, textual results in `text`, small binary results in `base64_data`, or a redirect in `location`. Large Harmony WMS images and existing staged files can return a direct `download_url`. For other oversized responses, narrow the search or request asynchronous processing for staged file links.
 
 ## Run
 
@@ -113,7 +114,8 @@ Then ask things like *"Show me today's APOD,"* *"Which asteroids pass within 5 l
 ## Notes
 
 - `gibs_tile_url` and `trek_tile_url` **construct** WMTS tile URLs rather than fetching them (those services return image tiles, not JSON). Each returns a capabilities URL so an agent can discover valid layers/products, matrix sets, and formats.
-- `exoplanet_query` takes raw ADQL, e.g. `select pl_name, hostname, disc_year from ps where disc_year > 2020`.
+- `exoplanet_query` takes raw ADQL, e.g. `select pl_name, hostname, disc_year from ps where disc_year > 2020`. The archive applies `TOP` before `ORDER BY`, so `top 5 … order by disc_year desc` does not return the five newest; narrow with `WHERE` and sort that instead.
+- `osdr_search` returns everything NASA's OSDR search indexes: NASA's own studies plus NIH GEO, EBI PRIDE, and MG-RAST records, each labelled with its source. `data_type: cgene` keeps it to NASA's own studies.
 - Trek tile paths are best-effort; some mosaics use `.jpg` or a different tile matrix set — verify against the per-body capabilities listing the tool returns.
 
 ## The RYASTRA fleet

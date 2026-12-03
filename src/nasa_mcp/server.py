@@ -1,15 +1,15 @@
 """
 nasa-mcp: a unified MCP server for NASA's public APIs.
 
-Every tool calls a NASA service: the NASA-run APIs in the "Browse APIs" section
-of api.nasa.gov, plus NASA Earthdata's CMR Search and Harmony:
+Every tool calls an API that NASA runs or lists in its catalog: all 16 in the
+"Browse APIs" section of api.nasa.gov, plus NASA Earthdata's CMR Search and Harmony:
 
   APOD, Asteroids NeoWs, DONKI, EONET, EPIC, Exoplanet Archive, GIBS, Mars
   weather (Curiosity/MSL), NASA Image & Video Library, Open Science Data Repository,
-  Satellite Situation Center, SSD/CNEOS, TechPort, TechTransfer, and the
+  Satellite Situation Center, SSD/CNEOS, TechPort, TechTransfer, TLE, and the
   Vesta/Moon/Mars Trek WMTS tile services.
 
-The catalog's TLE API is left out on purpose: NASA lists it but does not run it.
+The TLE API is the one NASA lists but does not run; tle.ivanstanojevic.me serves it.
 
 The keyed NASA endpoints use an API key read from the NASA_API_KEY environment
 variable (falling back to DEMO_KEY, which is heavily rate-limited). Get a free key
@@ -36,10 +36,15 @@ from fastmcp.exceptions import ToolError
 from nasa_mcp.compact import (
     EmptyResultNote,
     ResultSizeLimit,
+    eonet_view,
+    epic_dates_view,
+    epic_view,
     neo_browse_view,
     neo_feed_view,
     neo_view,
     nivl_view,
+    osdr_files_view,
+    osdr_search_view,
     osdr_view,
     plain_text,
     sentry_view,
@@ -387,17 +392,20 @@ async def eonet_events(
     days: Optional[int] = None,
     source: Optional[str] = None,
     category: Optional[str] = None,
+    full: bool = False,
 ) -> Any:
     """Curated natural events (wildfires, storms, volcanoes, etc.) from EONET v3.
 
     `status` open/closed, `days` = look-back window, `source` e.g. 'InciWeb',
-    `category` an EONET category id (see eonet_categories).
+    `category` an EONET category id (see eonet_categories). Each event comes
+    with its categories, sources, first date, latest position and number of
+    recorded positions; `full=True` returns every recorded position.
     """
     if days is not None and days < 1:
         raise ToolError("days must be 1 or more.")
     if limit is not None and limit < 1:
         raise ToolError("limit must be 1 or more.")
-    return await _get(
+    data = await _get(
         "https://eonet.gsfc.nasa.gov/api/v3/events",
         _clean(
             {
@@ -409,6 +417,7 @@ async def eonet_events(
             }
         ),
     )
+    return data if full else eonet_view(data)
 
 
 @mcp.tool
@@ -425,11 +434,16 @@ async def epic(
     collection: Literal["natural", "enhanced"] = "natural",
     date: Optional[str] = None,
     list_available_dates: bool = False,
+    full: bool = False,
 ) -> Any:
-    """Full-disc Earth imagery metadata from DSCOVR's EPIC camera.
+    """Full-disc Earth images from DSCOVR's EPIC camera.
 
-    Default returns the most recent set. Pass `date` (YYYY-MM-DD) for a specific day,
-    or `list_available_dates=True` to list every available date.
+    Default returns the most recent set. Pass `date` (YYYY-MM-DD) for a specific
+    day, or `list_available_dates=True` for the number of days with images, the
+    oldest and newest, and the 30 most recent. Each image comes with when it was
+    taken, the latitude and longitude at its centre, and links to its JPG and
+    full-resolution PNG on epic.gsfc.nasa.gov; `full=True` returns NASA's raw
+    metadata.
     """
     _check_date(date, "date")  # EPIC answers an unreadable date with an empty list
     if list_available_dates:
@@ -438,12 +452,25 @@ async def epic(
         path = f"/EPIC/api/{collection}/date/{quote(date, safe='')}"
     else:
         path = f"/EPIC/api/{collection}"
-    return await _get(f"{NASA}{path}", {"api_key": NASA_KEY})
+    data = await _get(f"{NASA}{path}", {"api_key": NASA_KEY})
+    if full:
+        return data
+    if list_available_dates:
+        return epic_dates_view(data, collection)
+    return epic_view(data, collection)
 
 
 # --------------------------------------------------------------------------- #
 # Exoplanet Archive (TAP / ADQL)
 # --------------------------------------------------------------------------- #
+_TOP = re.compile(r"\btop\s+(\d+)\b", re.IGNORECASE)
+_ORDER_BY = re.compile(r"\border\s+by\b", re.IGNORECASE)
+_TOP_NOTE = (
+    "The Exoplanet Archive applies TOP before ORDER BY, so these may not be the top "
+    "rows in that order. Drop TOP and narrow the query with WHERE instead."
+)
+
+
 @mcp.tool
 async def exoplanet_query(
     query: str, output_format: Literal["json", "csv", "votable"] = "json"
@@ -452,14 +479,23 @@ async def exoplanet_query(
 
     Example: "select pl_name, hostname, disc_year from ps where disc_year > 2020".
     Common tables: `ps` (planetary systems), `pscomppars`, `cumulative` (KOI).
-    Queries must finish within about 45 seconds: add TOP n or a WHERE clause for
-    large tables.
+    Queries must finish within about 45 seconds, so narrow large tables with
+    WHERE. Don't combine TOP n with ORDER BY: the archive takes the TOP rows
+    before sorting, so "top 5 ... order by disc_year desc" is not the 5 newest.
+    Filter with WHERE (e.g. disc_year = 2026) and sort that instead.
     """
-    return await _get(
+    data = await _get(
         "https://exoplanetarchive.ipac.caltech.edu/TAP/sync",
         {"query": query, "format": output_format},
         timeout=_ADQL_TIMEOUT,
     )
+    top = _TOP.search(query)
+    if not top or not _ORDER_BY.search(query):
+        return data
+    if isinstance(data, list):
+        # Fewer rows than TOP allows means TOP cut nothing, so the order holds.
+        return data if len(data) < int(top.group(1)) else {"note": _TOP_NOTE, "rows": data}
+    return {**data, "note": _TOP_NOTE} if isinstance(data, dict) else data
 
 
 # --------------------------------------------------------------------------- #
@@ -658,25 +694,42 @@ async def nivl_asset(nasa_id: str) -> Any:
 # --------------------------------------------------------------------------- #
 @mcp.tool
 async def osdr_search(
-    term: str, offset: int = 0, size: int = 25, data_type: Optional[str] = None
+    term: str,
+    offset: int = 0,
+    size: int = 25,
+    data_type: Optional[Literal["cgene", "nih_geo_gse", "ebi_pride", "mg_rast"]] = None,
+    full: bool = False,
 ) -> Any:
     """Search OSDR study datasets (space biology / life sciences).
 
-    `offset` is the result offset (sent as the API's `from`); `data_type` can
-    restrict the source: cgene, nih_geo_gse, ebi_pride, mg_rast.
+    Covers everything NASA's OSDR search indexes: NASA's own OSDR studies
+    ('cgene') plus NIH GEO, EBI PRIDE and MG-RAST records. Pass `data_type` to
+    search one of those, e.g. 'cgene' for NASA's own studies only. `offset` is
+    the result offset (sent as the API's `from`). Each study comes with its
+    source, accession, title, organism, assay, factors, release date and, for
+    NASA studies, a page link; `full=True` returns the search engine's raw hits.
     """
-    return await _get(
+    data = await _get(
         "https://osdr.nasa.gov/osdr/data/search",
         _clean({"term": term, "from": offset, "size": size, "type": data_type}),
     )
+    return data if full else osdr_search_view(data)
 
 
 @mcp.tool
-async def osdr_study_files(accession: str) -> Any:
-    """List data files for OSDR study accession(s), e.g. '87' or '137,87-95,153.2'."""
-    return await _get(
+async def osdr_study_files(accession: str, limit: int = 25, full: bool = False) -> Any:
+    """List data files for OSDR study accession(s), e.g. '87' or '137,87-95,153.2'.
+
+    Each study comes with its file count, files per category and up to `limit`
+    files (0 = all) with name, size in bytes, category and download link;
+    `full=True` returns OSDR's raw listing.
+    """
+    if limit < 0:
+        raise ToolError("limit must be 0 (every file) or more.")
+    data = await _get(
         f"https://osdr.nasa.gov/osdr/data/osd/files/{quote(accession, safe=',')}"
     )
+    return data if full else osdr_files_view(data, limit)
 
 
 @mcp.tool
@@ -818,6 +871,21 @@ async def tech_transfer(
     if not isinstance(data, dict) or "results" not in data:
         raise ToolError("TechTransfer returned an unexpected response instead of search results.")
     return data if full else tech_transfer_view(data, limit)
+
+
+# --------------------------------------------------------------------------- #
+# TLE — two-line element sets (tle.ivanstanojevic.me)
+# --------------------------------------------------------------------------- #
+@mcp.tool
+async def tle_search(search: str) -> Any:
+    """Search current two-line element sets (orbital data) by satellite name."""
+    return await _get("https://tle.ivanstanojevic.me/api/tle", {"search": search})
+
+
+@mcp.tool
+async def tle_get(satellite_number: int) -> Any:
+    """Get the current TLE for a satellite by its catalog (NORAD) number, e.g. 25544 (ISS)."""
+    return await _get(f"https://tle.ivanstanojevic.me/api/tle/{satellite_number}")
 
 
 # --------------------------------------------------------------------------- #
