@@ -9,4 +9,4 @@ try:
 except PackageNotFoundError:  # running from a source tree without an install
     __version__ = "0.0.0+dev"
 
-__all__ = ["main", "mcp", "__version__"]
+__all__ = ["__version__", "main", "mcp"]

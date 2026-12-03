@@ -26,7 +26,7 @@ import re
 from contextlib import asynccontextmanager
 from functools import cache
 from time import monotonic
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
@@ -120,16 +120,20 @@ def _clean(params: dict) -> dict:
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
-def _check_date(value: Optional[str], name: str) -> Optional[str]:
+def _check_date(value: str | None, name: str) -> str | None:
     """Reject anything but a real YYYY-MM-DD date; some APIs silently ignore bad ones."""
     if value is None:
         return None
     try:
-        valid = bool(_ISO_DATE.fullmatch(value)) and bool(datetime.date.fromisoformat(value))
+        valid = bool(_ISO_DATE.fullmatch(value)) and bool(
+            datetime.date.fromisoformat(value)
+        )
     except ValueError:
         valid = False
     if not valid:
-        raise ToolError(f"{name} must be a real date in YYYY-MM-DD form, not {value!r}.")
+        raise ToolError(
+            f"{name} must be a real date in YYYY-MM-DD form, not {value!r}."
+        )
     return value
 
 
@@ -160,7 +164,9 @@ def _attempt_limit(exc: httpx.HTTPError) -> int:
     return _MAX_ATTEMPTS if isinstance(exc, httpx.TransportError) else 1
 
 
-def _retry_delay(attempt: int, limit: int, started: float, timeout: float) -> Optional[float]:
+def _retry_delay(
+    attempt: int, limit: int, started: float, timeout: float
+) -> float | None:
     """Seconds to wait before the next try, or None when the call should give up."""
     delay = _BACKOFF_BASE * 2 ** (attempt - 1)
     if attempt >= limit or monotonic() - started + delay + timeout > _CALL_BUDGET:
@@ -177,7 +183,9 @@ def _error_body(response: httpx.Response) -> str:
     return plain_text(title.group(1) if title else response.text, 300)
 
 
-def _request_error(url: str, exc: httpx.HTTPError, attempt: int, timeout: float) -> ToolError:
+def _request_error(
+    url: str, exc: httpx.HTTPError, attempt: int, timeout: float
+) -> ToolError:
     """Say what failed and how often, without leaking the API key."""
     tries = f" after {attempt} attempts" if attempt > 1 else ""
     if isinstance(exc, httpx.HTTPStatusError):
@@ -216,8 +224,8 @@ def _parse(r: httpx.Response) -> Any:
 
 async def _get(
     url: str,
-    params: Optional[dict] = None,
-    headers: Optional[dict] = None,
+    params: dict | None = None,
+    headers: dict | None = None,
     timeout: float = _ATTEMPT_TIMEOUT,
 ) -> Any:
     """GET with quick retries for transient failures, inside the per-call time budget."""
@@ -242,10 +250,10 @@ async def _get(
 # --------------------------------------------------------------------------- #
 @mcp.tool
 async def apod(
-    date: Optional[str] = None,
-    start_date: Optional[str] = None,
-    end_date: Optional[str] = None,
-    count: Optional[int] = None,
+    date: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    count: int | None = None,
     thumbs: bool = False,
 ) -> Any:
     """NASA's Astronomy Picture of the Day: image/video URL, title, and explanation.
@@ -271,7 +279,7 @@ async def apod(
 # --------------------------------------------------------------------------- #
 @mcp.tool
 async def neo_feed(
-    start_date: str, end_date: Optional[str] = None, full: bool = False
+    start_date: str, end_date: str | None = None, full: bool = False
 ) -> Any:
     """Near-Earth asteroids by closest-approach date range (max 7 days per request).
 
@@ -332,16 +340,16 @@ async def donki(
         "WSAEnlilSimulations",
         "notifications",
     ],
-    start_date: Optional[str] = None,
-    end_date: Optional[str] = None,
-    location: Optional[str] = None,
-    catalog: Optional[str] = None,
-    most_accurate_only: Optional[bool] = None,
-    complete_entry_only: Optional[bool] = None,
-    speed: Optional[int] = None,
-    half_angle: Optional[int] = None,
-    keyword: Optional[str] = None,
-    notification_type: Optional[str] = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    location: str | None = None,
+    catalog: str | None = None,
+    most_accurate_only: bool | None = None,
+    complete_entry_only: bool | None = None,
+    speed: int | None = None,
+    half_angle: int | None = None,
+    keyword: str | None = None,
+    notification_type: str | None = None,
 ) -> Any:
     """Space-weather events from DONKI. Pick a `service`:
 
@@ -379,7 +387,9 @@ async def donki(
     # shared helper also supports text APIs, so reject its HTML/text result here
     # instead of returning a migration notice as a successful space-weather call.
     if result is not None and not isinstance(result, list):
-        raise ToolError("DONKI returned an unexpected response; expected a JSON event list.")
+        raise ToolError(
+            "DONKI returned an unexpected response; expected a JSON event list."
+        )
     return result
 
 
@@ -388,11 +398,11 @@ async def donki(
 # --------------------------------------------------------------------------- #
 @mcp.tool
 async def eonet_events(
-    status: Optional[Literal["open", "closed"]] = None,
-    limit: Optional[int] = None,
-    days: Optional[int] = None,
-    source: Optional[str] = None,
-    category: Optional[str] = None,
+    status: Literal["open", "closed"] | None = None,
+    limit: int | None = None,
+    days: int | None = None,
+    source: str | None = None,
+    category: str | None = None,
     full: bool = False,
 ) -> Any:
     """Curated natural events (wildfires, storms, volcanoes, etc.) from EONET v3.
@@ -433,7 +443,7 @@ async def eonet_categories() -> Any:
 @mcp.tool
 async def epic(
     collection: Literal["natural", "enhanced"] = "natural",
-    date: Optional[str] = None,
+    date: str | None = None,
     list_available_dates: bool = False,
     full: bool = False,
 ) -> Any:
@@ -495,7 +505,9 @@ async def exoplanet_query(
         return data
     if isinstance(data, list):
         # Fewer rows than TOP allows means TOP cut nothing, so the order holds.
-        return data if len(data) < int(top.group(1)) else {"note": _TOP_NOTE, "rows": data}
+        return (
+            data if len(data) < int(top.group(1)) else {"note": _TOP_NOTE, "rows": data}
+        )
     return {**data, "note": _TOP_NOTE} if isinstance(data, dict) else data
 
 
@@ -508,7 +520,7 @@ def gibs_tile_url(
     z: int,
     row: int,
     col: int,
-    time: Optional[str] = None,
+    time: str | None = None,
     projection: str = "epsg4326",
     tile_matrix_set: str = "250m",
     image_format: str = "jpg",
@@ -577,14 +589,14 @@ def _sol_summary(s: dict) -> dict:
 _STALE_DAYS = 30
 
 
-def _feed_age(newest: Optional[str]) -> dict:
+def _feed_age(newest: str | None) -> dict:
     """How old the newest sol in the REMS feed is, with a note when it looks stale."""
     info: dict[str, Any] = {"newest_data": newest, "data_age_days": None}
     try:
         newest_day = datetime.date.fromisoformat(newest or "")
     except ValueError:
         return info
-    age = (datetime.datetime.now(datetime.timezone.utc).date() - newest_day).days
+    age = (datetime.datetime.now(datetime.UTC).date() - newest_day).days
     info["data_age_days"] = age
     if age > _STALE_DAYS:
         info["note"] = (
@@ -596,9 +608,9 @@ def _feed_age(newest: Optional[str]) -> dict:
 
 @mcp.tool
 async def mars_weather(
-    limit: Optional[int] = 10,
-    sol: Optional[int] = None,
-    date: Optional[str] = None,
+    limit: int | None = 10,
+    sol: int | None = None,
+    date: str | None = None,
 ) -> Any:
     """Recent per-Sol Mars surface weather from the Curiosity rover (MSL / REMS).
 
@@ -625,7 +637,9 @@ async def mars_weather(
         raise ToolError(f"Unexpected response from Mars weather feed: {data!r:.200}")
 
     soles = data.get("soles") or []
-    newest = next((s.get("terrestrial_date") for s in soles if s.get("terrestrial_date")), None)
+    newest = next(
+        (s.get("terrestrial_date") for s in soles if s.get("terrestrial_date")), None
+    )
     if sol is not None:
         soles = [s for s in soles if str(s.get("sol")) == str(sol)]
     if date is not None:
@@ -640,7 +654,8 @@ async def mars_weather(
             "NASA/JPL-Caltech & Centro de Astrobiología (CAB) — Curiosity rover "
             "REMS, via mars.nasa.gov"
         ),
-        "disclaimer": " ".join(str(descriptions.get("disclaimer_en") or "").split()) or None,
+        "disclaimer": " ".join(str(descriptions.get("disclaimer_en") or "").split())
+        or None,
         **_feed_age(newest),
         "sol_count": len(soles),
         "soles": [_sol_summary(s) for s in soles],
@@ -653,10 +668,10 @@ async def mars_weather(
 @mcp.tool
 async def nivl_search(
     q: str,
-    media_type: Optional[Literal["image", "video", "audio"]] = None,
-    year_start: Optional[str] = None,
-    year_end: Optional[str] = None,
-    page: Optional[int] = None,
+    media_type: Literal["image", "video", "audio"] | None = None,
+    year_start: str | None = None,
+    year_end: str | None = None,
+    page: int | None = None,
     page_size: int = 20,
     full: bool = False,
 ) -> Any:
@@ -698,7 +713,7 @@ async def osdr_search(
     term: str,
     offset: int = 0,
     size: int = 25,
-    data_type: Optional[Literal["cgene", "nih_geo_gse", "ebi_pride", "mg_rast"]] = None,
+    data_type: Literal["cgene", "nih_geo_gse", "ebi_pride", "mg_rast"] | None = None,
     full: bool = False,
 ) -> Any:
     """Search OSDR study datasets (space biology / life sciences).
@@ -751,7 +766,7 @@ async def osdr_study_metadata(accession: str, full: bool = False) -> Any:
 # Satellite Situation Center (SSCWeb)
 # --------------------------------------------------------------------------- #
 @mcp.tool
-async def ssc_observatories(search: Optional[str] = None, full: bool = False) -> Any:
+async def ssc_observatories(search: str | None = None, full: bool = False) -> Any:
     """List spacecraft/observatories tracked by the Satellite Situation Center.
 
     Returns each observatory's ID, name and coverage dates; `search` keeps those
@@ -770,10 +785,10 @@ async def ssc_observatories(search: Optional[str] = None, full: bool = False) ->
 # --------------------------------------------------------------------------- #
 @mcp.tool
 async def ssd_close_approaches(
-    date_min: Optional[str] = None,
-    date_max: Optional[str] = None,
-    dist_max: Optional[str] = None,
-    body: Optional[str] = None,
+    date_min: str | None = None,
+    date_max: str | None = None,
+    dist_max: str | None = None,
+    body: str | None = None,
 ) -> Any:
     """JPL CNEOS close-approach data (CAD) for asteroids & comets.
 
@@ -794,9 +809,7 @@ async def ssd_close_approaches(
 
 
 @mcp.tool
-async def ssd_fireballs(
-    date_min: Optional[str] = None, limit: Optional[int] = None
-) -> Any:
+async def ssd_fireballs(date_min: str | None = None, limit: int | None = None) -> Any:
     """JPL CNEOS fireball atmospheric-impact data reported by US Government sensors."""
     return await _get(
         "https://ssd-api.jpl.nasa.gov/fireball.api",
@@ -806,7 +819,7 @@ async def ssd_fireballs(
 
 @mcp.tool
 async def ssd_sentry(
-    designation: Optional[str] = None, limit: int = 20, full: bool = False
+    designation: str | None = None, limit: int = 20, full: bool = False
 ) -> Any:
     """JPL CNEOS Sentry Earth-impact risk data.
 
@@ -826,7 +839,7 @@ async def ssd_sentry(
 # TechPort — NASA technology projects
 # --------------------------------------------------------------------------- #
 @mcp.tool
-async def techport_projects(updated_since: Optional[str] = None) -> Any:
+async def techport_projects(updated_since: str | None = None) -> Any:
     """List TechPort project IDs (optionally only those `updated_since` YYYY-MM-DD)."""
     return await _get(
         f"{NASA}/techport/api/projects",
@@ -870,7 +883,9 @@ async def tech_transfer(
     """
     data = await _get(f"{TECH_TRANSFER}/{category}/{quote(query, safe='')}")
     if not isinstance(data, dict) or "results" not in data:
-        raise ToolError("TechTransfer returned an unexpected response instead of search results.")
+        raise ToolError(
+            "TechTransfer returned an unexpected response instead of search results."
+        )
     return data if full else tech_transfer_view(data, limit)
 
 

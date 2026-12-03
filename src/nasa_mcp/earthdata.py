@@ -8,7 +8,7 @@ import json
 import os
 import re
 from collections.abc import Callable
-from datetime import date, datetime, time, timezone
+from datetime import UTC, date, datetime, time
 from typing import Any, Literal, TypedDict
 from urllib.parse import quote, unquote
 from uuid import UUID
@@ -35,11 +35,21 @@ _BINARY_LIMIT = 96_000
 # One try per call, because a GET can start a Harmony job; stay inside client limits.
 _TIMEOUT = 30.0
 _CMR_HEADER_NAMES = {
-    "cmr-hits", "cmr-request-id", "cmr-search-after", "cmr-scroll-id", "cmr-timed-out",
-    "cmr-shapefile-original-point-count", "cmr-shapefile-simplified-point-count",
+    "cmr-hits",
+    "cmr-request-id",
+    "cmr-search-after",
+    "cmr-scroll-id",
+    "cmr-timed-out",
+    "cmr-shapefile-original-point-count",
+    "cmr-shapefile-simplified-point-count",
 }
 _RESPONSE_HEADERS = _CMR_HEADER_NAMES | {
-    "content-disposition", "content-length", "content-type", "etag", "link", "retry-after",
+    "content-disposition",
+    "content-length",
+    "content-type",
+    "etag",
+    "link",
+    "retry-after",
 }
 _CMR_ADMIN_PATHS = {"caches", "clear-cache", "reset"}
 _HARMONY_USER_ROUTES = re.compile(
@@ -88,7 +98,9 @@ def _path(path: str) -> str:
         or any(ord(char) < 32 or ord(char) == 127 for char in decoded)
         or any(segment in {".", ".."} for segment in decoded.split("/"))
     ):
-        raise ToolError("Use an API path starting with / and pass query parameters separately.")
+        raise ToolError(
+            "Use an API path starting with / and pass query parameters separately."
+        )
     return decoded
 
 
@@ -110,8 +122,10 @@ def _body_kwargs(body: RequestBody | None, headers: dict[str, str]) -> dict[str,
         for upload in uploads:
             try:
                 data = base64.b64decode(upload["base64_data"], validate=True)
-            except (binascii.Error, ValueError):
-                raise ToolError("Multipart file contents must use valid base64.") from None
+            except binascii.Error, ValueError:
+                raise ToolError(
+                    "Multipart file contents must use valid base64."
+                ) from None
             parts.append(
                 (upload["field"], (upload["filename"], data, upload["content_type"]))
             )
@@ -150,16 +164,22 @@ def _redirect(response: httpx.Response, result: dict, token: str) -> dict:
 def _download_url(response: httpx.Response, token: str) -> str | None:
     url = response.url
     if response.request.method != "GET" or not (
-        url.path.rstrip("/").endswith("/wms") or url.path.startswith("/service-results/")
+        url.path.rstrip("/").endswith("/wms")
+        or url.path.startswith("/service-results/")
     ):
         return None
     if any(
         key.lower() in {"token", "access_token", "authorization", "api_key"}
-        or key.lower().startswith("x-amz-") for key in url.params.keys()
+        or key.lower().startswith("x-amz-")
+        for key in url.params
     ):
         return None
     location = str(url)
-    return None if token and (token in location or quote(token, safe="") in location) else location
+    return (
+        None
+        if token and (token in location or quote(token, safe="") in location)
+        else location
+    )
 
 
 def _http_error(status: int, detail: str, token: str) -> ToolError:
@@ -190,12 +210,16 @@ async def _response_data(response: httpx.Response, result: dict, token: str) -> 
 
     encoding = response.encoding or "utf-8"
     if response.is_error:
-        raise _http_error(response.status_code, buffer.decode(encoding, errors="replace"), token)
+        raise _http_error(
+            response.status_code, buffer.decode(encoding, errors="replace"), token
+        )
     if truncated:
         result["truncated"] = True
         if download_url := _download_url(response, token):
             result["download_url"] = download_url
-            result["message"] = "Open the download URL directly using your Earthdata Login."
+            result["message"] = (
+                "Open the download URL directly using your Earthdata Login."
+            )
         else:
             result["message"] = (
                 "Response exceeds the MCP size limit. Use a smaller search page, "
@@ -217,7 +241,9 @@ async def _response_data(response: httpx.Response, result: dict, token: str) -> 
     return result
 
 
-def _transport_error(exc: httpx.HTTPError, origin: str, token: str, path: str = "") -> ToolError:
+def _transport_error(
+    exc: httpx.HTTPError, origin: str, token: str, path: str = ""
+) -> ToolError:
     """Say why an Earthdata request failed, without retrying or leaking the token."""
     if isinstance(exc, httpx.TimeoutException):
         reason = f"no answer within {_TIMEOUT:g} s"
@@ -261,13 +287,19 @@ async def _request(
     # Earthdata request, since the initial operation may already have succeeded.
     try:
         async with http().stream(
-            method, origin + path, params=query, headers=headers,
-            follow_redirects=False, timeout=_TIMEOUT, **request_body,
+            method,
+            origin + path,
+            params=query,
+            headers=headers,
+            follow_redirects=False,
+            timeout=_TIMEOUT,
+            **request_body,
         ) as response:
             result = {
                 "status_code": response.status_code,
                 "headers": {
-                    name: value for name, value in response.headers.items()
+                    name: value
+                    for name, value in response.headers.items()
                     if name in _RESPONSE_HEADERS
                 },
             }
@@ -281,7 +313,9 @@ async def _request(
 def _bbox(bbox: BBox) -> BBox:
     west, south, east, north = bbox
     if not (
-        -180 <= west <= 180 and -180 <= east <= 180 and -90 <= south < north <= 90
+        -180 <= west <= 180
+        and -180 <= east <= 180
+        and -90 <= south < north <= 90
         and west != east
     ):
         raise ToolError("Use a valid bounding box in west, south, east, north order.")
@@ -297,14 +331,20 @@ def _harmony_timestamp(value: str, end: bool = False) -> str:
         else:
             parsed = datetime.fromisoformat(value)
     except ValueError:
-        raise ToolError("Use YYYY-MM-DD or ISO 8601 timestamps for time filters.") from None
+        raise ToolError(
+            "Use YYYY-MM-DD or ISO 8601 timestamps for time filters."
+        ) from None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        parsed = parsed.replace(tzinfo=UTC)
+    return (
+        parsed.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    )
 
 
-def _harmony_subsets(bbox: BBox | None, start: str | None, end: str | None) -> list[str]:
-    axes = []
+def _harmony_subsets(
+    bbox: BBox | None, start: str | None, end: str | None
+) -> list[Value]:
+    axes: list[Value] = []
     if bbox is not None:
         west, south, east, north = _bbox(bbox)
         axes.extend([f"lon({west}:{east})", f"lat({south}:{north})"])
@@ -338,11 +378,16 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
         if not 1 <= page_size <= 2000:
             raise ToolError("CMR page_size must be between 1 and 2000.")
         query = {
-            "keyword": keyword, "short_name": short_name, "version": version,
-            "provider": provider, "page_size": page_size,
+            "keyword": keyword,
+            "short_name": short_name,
+            "version": version,
+            "provider": provider,
+            "page_size": page_size,
         }
         result = await _request(
-            http, CMR, "/search/collections.umm_json",
+            http,
+            CMR,
+            "/search/collections.umm_json",
             query={key: value for key, value in query.items() if value is not None},
             pagination={"CMR-Search-After": search_after} if search_after else None,
         )
@@ -367,13 +412,19 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
         """
         if not 1 <= page_size <= 2000:
             raise ToolError("CMR page_size must be between 1 and 2000.")
-        query: Parameters = {"collection_concept_id": collection_id, "page_size": page_size}
+        query: Parameters = {
+            "collection_concept_id": collection_id,
+            "page_size": page_size,
+        }
         if bbox is not None:
             query["bounding_box"] = ",".join(map(str, _bbox(bbox)))
         if temporal:
             query["temporal"] = temporal
         result = await _request(
-            http, CMR, "/search/granules.umm_json", query=query,
+            http,
+            CMR,
+            "/search/granules.umm_json",
+            query=query,
             pagination={"CMR-Search-After": search_after} if search_after else None,
         )
         return result if full else cmr_items_view(result, cmr_granule_view)
@@ -402,7 +453,9 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
         decoded = _path(path)
         route = decoded.rstrip("/").split("/")
         if (
-            len(route) < 3 or route[1] != "search" or not route[2]
+            len(route) < 3
+            or route[1] != "search"
+            or not route[2]
             or route[2].split(".")[0] in _CMR_ADMIN_PATHS
         ):
             raise ToolError("Use a CMR Search consumer API path under /search/.")
@@ -411,7 +464,9 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
             pagination["CMR-Search-After"] = search_after
         if scroll_id:
             pagination["CMR-Scroll-Id"] = scroll_id
-        result = await _request(http, CMR, path, method, query, body, accept, pagination)
+        result = await _request(
+            http, CMR, path, method, query, body, accept, pagination
+        )
         if not full and "data" in result:
             result["data"] = count_associations(result["data"])
         return result
@@ -421,8 +476,10 @@ def _register_harmony(mcp: FastMCP, http: HTTPClient) -> None:
 
     @mcp.tool
     async def harmony_capabilities(
-        collection: str, version: Literal[1, 2, 3] = 3,
-        variable_filter: str | None = None, full: bool = False,
+        collection: str,
+        version: Literal[1, 2, 3] = 3,
+        variable_filter: str | None = None,
+        full: bool = False,
     ) -> dict:
         """Get allowed subsetting, transformations, variables and formats for a dataset.
 
@@ -432,7 +489,10 @@ def _register_harmony(mcp: FastMCP, http: HTTPClient) -> None:
         """
         key = "collectionId" if re.fullmatch(r"C[0-9]+-.+", collection) else "shortName"
         result = await _request(
-            http, HARMONY, "/capabilities", query={key: collection, "version": version},
+            http,
+            HARMONY,
+            "/capabilities",
+            query={key: collection, "version": version},
             accept="application/json",
         )
         return result if full else harmony_capabilities_view(result, variable_filter)
@@ -459,7 +519,9 @@ def _register_harmony(mcp: FastMCP, http: HTTPClient) -> None:
         options, use harmony_request.
         """
         if not (bbox is not None or start or end or granule_id or max_results):
-            raise ToolError("Specify a bounding box, time range, granule ID, or input limit.")
+            raise ToolError(
+                "Specify a bounding box, time range, granule ID, or input limit."
+            )
         if max_results is not None and max_results < 1:
             raise ToolError("max_results must be positive.")
         if not collection_id or "/" in collection_id:
@@ -469,7 +531,8 @@ def _register_harmony(mcp: FastMCP, http: HTTPClient) -> None:
         if axes:
             query["subset"] = axes
         if variables:
-            query["variable"] = list(variables)  # one parameter per variable
+            variable_values: list[Value] = [*variables]
+            query["variable"] = variable_values  # one parameter per variable
         if granule_id:
             query["granuleId"] = granule_id
         if output_format:
@@ -493,11 +556,16 @@ def _register_harmony(mcp: FastMCP, http: HTTPClient) -> None:
         try:
             job_id = str(UUID(job_id))
         except ValueError:
-            raise ToolError("Use the UUID returned by Harmony for the job ID.") from None
+            raise ToolError(
+                "Use the UUID returned by Harmony for the job ID."
+            ) from None
         return await _request(
-            http, HARMONY, f"/jobs/{job_id}",
+            http,
+            HARMONY,
+            f"/jobs/{job_id}",
             query={"page": page} if page is not None else None,
-            accept="application/json", requires_login=True,
+            accept="application/json",
+            requires_login=True,
         )
 
     @mcp.tool
