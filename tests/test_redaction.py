@@ -81,11 +81,6 @@ def test_error_messages_hide_the_api_key(monkeypatch):
     assert "API key *** is not authorized" in str(error.value)
 
 
-def test_the_public_demo_key_is_left_alone(monkeypatch):
-    monkeypatch.setattr(server, "NASA_KEY", "DEMO_KEY")
-    assert server._scrub("api_key=DEMO_KEY") == "api_key=DEMO_KEY"
-
-
 def test_earthdata_text_results_hide_the_token(monkeypatch):
     def handler(_request):
         return httpx.Response(

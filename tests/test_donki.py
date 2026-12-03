@@ -27,6 +27,7 @@ def run_donki(monkeypatch, handler, **arguments):
 
 def through_server(monkeypatch, handler, arguments):
     """Call donki through the MCP server, so its result middleware runs too."""
+    monkeypatch.setattr(server, "NASA_KEY", "test-nasa-key")
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:

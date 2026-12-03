@@ -1,6 +1,9 @@
 """Bad inputs are refused with a clear message before any request goes out."""
 
 import asyncio
+import os
+import subprocess
+import sys
 
 import httpx
 import pytest
@@ -9,6 +12,40 @@ from fastmcp.exceptions import ToolError
 
 from nasa_mcp import server
 from nasa_mcp.earthdata import register_earthdata
+
+
+@pytest.mark.parametrize("value", [None, "", " \t "])
+def test_missing_or_blank_nasa_api_key_stops_cli_startup(value):
+    env = {**os.environ, "PYTHON_DOTENV_DISABLED": "1"}
+    if value is None:
+        env.pop("NASA_API_KEY", None)
+    else:
+        env["NASA_API_KEY"] = value
+    result = subprocess.run(
+        [sys.executable, "-c", "from nasa_mcp.server import main; main()"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.strip() == (
+        "Set NASA_API_KEY to your NASA API key before starting the server."
+    )
+
+
+def test_blank_nasa_api_key_stops_embedded_startup(monkeypatch):
+    monkeypatch.setattr(server, "NASA_KEY", "")
+
+    async def run():
+        async with server._lifespan():
+            pytest.fail("Server started with a blank key")
+
+    with pytest.raises(RuntimeError, match="Set NASA_API_KEY"):
+        asyncio.run(run())
 
 
 def refused(monkeypatch, tool, **arguments):

@@ -262,7 +262,9 @@ def test_nonidentity_response_is_closed_before_reading(monkeypatch):
     assert events == ["closed"]
 
 
-def test_server_lifespan_clears_the_http_client_cache():
+def test_server_lifespan_clears_the_http_client_cache(monkeypatch):
+    monkeypatch.setattr(server, "NASA_KEY", "test-nasa-key")
+
     async def run():
         async with server._lifespan():
             first = server._http()

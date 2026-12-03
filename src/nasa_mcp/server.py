@@ -9,11 +9,8 @@ Every tool calls an API that NASA runs or lists in its catalog: all 16 in the
   Satellite Situation Center, SSD/CNEOS, TechPort, TechTransfer, TLE, and the
   Vesta/Moon/Mars Trek WMTS tile services.
 
-The TLE API is the one NASA lists but does not run; tle.ivanstanojevic.me serves it.
-
-The keyed NASA endpoints use an API key read from the NASA_API_KEY environment
-variable (falling back to DEMO_KEY, which is heavily rate-limited). Get a free key
-at https://api.nasa.gov.
+The TLE API is listed by NASA and served by tle.ivanstanojevic.me.
+Set NASA_API_KEY before starting the server. Get a key at https://api.nasa.gov.
 """
 
 from __future__ import annotations
@@ -64,7 +61,8 @@ except ModuleNotFoundError:  # pragma: no cover - python-dotenv is optional
 
 NASA = "https://api.nasa.gov"
 DONKI = "https://ccmc.gsfc.nasa.gov/DONKI-API/get"
-NASA_KEY = os.environ.get("NASA_API_KEY", "").strip() or "DEMO_KEY"
+NASA_KEY = os.environ.get("NASA_API_KEY", "").strip()
+_NASA_KEY_REQUIRED = "Set NASA_API_KEY to your NASA API key before starting the server."
 
 
 @cache
@@ -79,7 +77,9 @@ def _http() -> httpx.AsyncClient:
 
 @asynccontextmanager
 async def _lifespan(*_args, **_kwargs):
-    """Close the shared AsyncClient on server shutdown (only if it was created)."""
+    """Validate startup configuration and close the HTTP client on shutdown."""
+    if not NASA_KEY:
+        raise RuntimeError(_NASA_KEY_REQUIRED)
     try:
         yield
     finally:
@@ -92,9 +92,8 @@ async def _lifespan(*_args, **_kwargs):
 mcp = FastMCP(
     name="nasa-mcp",
     instructions=(
-        "Tools for NASA's public APIs. Dates are YYYY-MM-DD unless noted "
-        "(DONKI/CNEOS accept the same format). Keyed NASA endpoints use the "
-        "NASA_API_KEY env var, defaulting to the rate-limited DEMO_KEY. "
+        "Tools for NASA's public APIs. Dates are YYYY-MM-DD unless noted. "
+        "The server requires NASA_API_KEY for its keyed endpoints. "
         "DONKI uses the public CCMC API and needs no key. Earthdata tools use "
         "the NASA_EARTHDATA_TOKEN environment variable for authenticated requests. "
         "Large responses are summarized; tools that do this accept full=True for "
@@ -109,8 +108,8 @@ register_earthdata(mcp, _http)
 
 
 def _scrub(text: str) -> str:
-    """Redact a real API key from text (defense-in-depth; DEMO_KEY is public)."""
-    if NASA_KEY and NASA_KEY != "DEMO_KEY":
+    """Redact the configured NASA API key from text."""
+    if NASA_KEY:
         return text.replace(NASA_KEY, "***")
     return text
 
@@ -991,6 +990,8 @@ async def _run_stdio() -> None:
 
 def main() -> None:
     """Console entry point: run the server over stdio."""
+    if not NASA_KEY:
+        raise SystemExit(_NASA_KEY_REQUIRED)
     with suppress(KeyboardInterrupt):
         asyncio.run(_run_stdio())
 
