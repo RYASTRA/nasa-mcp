@@ -23,7 +23,7 @@ import datetime
 import json
 import os
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from functools import cache
 from time import monotonic
 from typing import Any, Literal
@@ -938,9 +938,26 @@ def trek_tile_url(
     }
 
 
+async def _run_stdio() -> None:
+    """Give FastMCP time to shut down after the console is interrupted."""
+    server_task = asyncio.create_task(mcp.run_async())
+    try:
+        await asyncio.shield(server_task)
+    except asyncio.CancelledError:
+        server_task.cancel()
+        _, pending = await asyncio.wait({server_task}, timeout=2.0)
+        if pending:
+            # The MCP SDK can wait indefinitely for a blocked stdin reader.
+            # Exiting the process also releases that worker thread.
+            os._exit(130)
+        await server_task
+        raise
+
+
 def main() -> None:
     """Console entry point: run the server over stdio."""
-    mcp.run()
+    with suppress(KeyboardInterrupt):
+        asyncio.run(_run_stdio())
 
 
 if __name__ == "__main__":

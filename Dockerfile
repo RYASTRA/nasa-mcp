@@ -48,4 +48,6 @@ CMD ["-q"]
 # stream isn't corrupted.
 FROM base AS runtime
 USER appuser
+# Route docker stop through the same shutdown path as Ctrl+C.
+STOPSIGNAL SIGINT
 ENTRYPOINT ["nasa-mcp"]

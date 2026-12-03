@@ -81,7 +81,9 @@ The server speaks MCP over **stdio**, so run it interactively:
 docker run --rm -i -e NASA_API_KEY=your_key_here nasa-mcp
 ```
 
-It then waits on stdin for a JSON-RPC handshake — that's expected; your MCP client drives the conversation (Ctrl-C to exit). Keep `-i` so stdin stays open, and do **not** add `-t`: a TTY corrupts the stdio JSON-RPC stream.
+The server waits on stdin for a JSON-RPC handshake from your MCP client. Keep `-i` to leave stdin open, and omit `-t` to preserve the stdio JSON-RPC stream.
+
+Press **Ctrl+C** to stop a foreground run, or press **Ctrl+D** on an empty line on macOS or Linux to close stdin. To stop the server from another terminal, find the container with `docker ps` and pass its name or ID to `docker stop`. The image uses `SIGINT` for both Ctrl+C and `docker stop`.
 
 ## Use it from Claude
 
