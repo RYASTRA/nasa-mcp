@@ -53,6 +53,7 @@ from nasa_mcp.compact import (
     techport_view,
 )
 from nasa_mcp.earthdata import register_earthdata
+from nasa_mcp.http_response import read_get
 
 try:  # optional convenience: load NASA_API_KEY from a local .env if available
     from dotenv import load_dotenv
@@ -147,6 +148,8 @@ _ATTEMPT_TIMEOUT = 15.0  # seconds allowed for each try
 _ADQL_TIMEOUT = 45.0  # Exoplanet Archive queries can be slow
 _CALL_BUDGET = 50.0  # seconds for a whole call; MCP clients commonly give up at 60
 _BACKOFF_BASE = 0.5  # seconds; doubled each retry (0.5s, 1.0s, ...)
+_RESPONSE_LIMIT = 8 * 1024 * 1024  # Curiosity's full feed needs several megabytes
+_ERROR_LIMIT = 8_192
 
 
 def _describe(exc: Exception) -> str:
@@ -155,11 +158,11 @@ def _describe(exc: Exception) -> str:
     return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
 
-def _attempt_limit(exc: httpx.HTTPError) -> int:
+def _attempt_limit(exc: httpx.HTTPError | TimeoutError) -> int:
     """How many tries an error deserves: one for client errors, fewer for timeouts."""
     if isinstance(exc, httpx.HTTPStatusError):
         return _MAX_ATTEMPTS if exc.response.status_code in _RETRY_STATUSES else 1
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
         return _MAX_TIMEOUT_ATTEMPTS
     return _MAX_ATTEMPTS if isinstance(exc, httpx.TransportError) else 1
 
@@ -177,23 +180,27 @@ def _retry_delay(
 _HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 
 
-def _error_body(response: httpx.Response) -> str:
+def _error_body(text: str) -> str:
     """The readable part of an error body: an HTML page's title, or text without markup."""
-    title = _HTML_TITLE.search(response.text[:2_000])
-    return plain_text(title.group(1) if title else response.text, 300)
+    title = _HTML_TITLE.search(text[:2_000])
+    return plain_text(title.group(1) if title else text, 300)
 
 
 def _request_error(
-    url: str, exc: httpx.HTTPError, attempt: int, timeout: float
+    url: str,
+    exc: httpx.HTTPError | TimeoutError,
+    attempt: int,
+    timeout: float,
+    text: str,
 ) -> ToolError:
     """Say what failed and how often, without leaking the API key."""
     tries = f" after {attempt} attempts" if attempt > 1 else ""
     if isinstance(exc, httpx.HTTPStatusError):
-        body = _error_body(exc.response)
+        body = _error_body(text)
         message = f"{url} -> HTTP {exc.response.status_code}{tries}" + (
             f": {body}" if body else "."
         )
-    elif isinstance(exc, httpx.TimeoutException):
+    elif isinstance(exc, (httpx.TimeoutException, TimeoutError)):
         message = (
             f"{url} did not answer within {timeout:g} s{tries} ({type(exc).__name__}). "
             "The service may be down or overloaded; try again later."
@@ -205,12 +212,11 @@ def _request_error(
     return ToolError(_scrub(message))
 
 
-def _parse(r: httpx.Response) -> Any:
+def _parse(ctype: str, text: str) -> Any:
     """Decode a successful response body, scrubbing the API key from it first."""
     # Some APIs echo the request URL back (NeoWs page links carry api_key=...),
     # so scrub the key from every body before it can reach a tool result.
-    ctype = r.headers.get("content-type", "")
-    text = _scrub(r.text)
+    text = _scrub(text)
     # Some APIs mislabel JSON (EONET says application/rss+xml, TechTransfer says
     # text/html), so try JSON whenever the body looks like it, whatever the label.
     if text and ("json" in ctype or text.lstrip()[:1] in ("{", "[")):
@@ -233,16 +239,29 @@ async def _get(
     attempt = 0
     while True:
         attempt += 1
+        text = ""
+        remaining = _CALL_BUDGET - (monotonic() - started)
         try:
-            r = await _http().get(url, params=params, headers=headers, timeout=timeout)
-            r.raise_for_status()
-        except httpx.HTTPError as e:
-            delay = _retry_delay(attempt, _attempt_limit(e), started, timeout)
+            if remaining <= 0:
+                raise TimeoutError
+            client = _http()
+            attempt_timeout = min(timeout, remaining)
+            request = client.build_request(
+                "GET", url, params=params, headers=headers, timeout=attempt_timeout
+            )
+            response, text = await read_get(
+                client, request, _RESPONSE_LIMIT, _ERROR_LIMIT, attempt_timeout
+            )
+            response.raise_for_status()
+        except (httpx.HTTPError, TimeoutError) as exc:
+            delay = _retry_delay(attempt, _attempt_limit(exc), started, timeout)
             if delay is None:
-                raise _request_error(url, e, attempt, timeout) from e
+                raise _request_error(
+                    url, exc, attempt, min(timeout, _CALL_BUDGET), text
+                ) from None
             await asyncio.sleep(delay)
             continue
-        return _parse(r)
+        return _parse(response.headers.get("content-type", ""), text)
 
 
 # --------------------------------------------------------------------------- #
@@ -633,10 +652,11 @@ async def mars_weather(
         MSL_WEATHER_FEED,
         {"feed": "weather", "category": "msl", "feedtype": "json", "ver": "1.0"},
     )
-    if not isinstance(data, dict):
-        raise ToolError(f"Unexpected response from Mars weather feed: {data!r:.200}")
-
-    soles = data.get("soles") or []
+    soles = data.get("soles") if isinstance(data, dict) else None
+    if not isinstance(soles, list) or any(not isinstance(row, dict) for row in soles):
+        raise ToolError(
+            "Mars weather feed returned an unexpected response. Try again later."
+        )
     newest = next(
         (s.get("terrestrial_date") for s in soles if s.get("terrestrial_date")), None
     )

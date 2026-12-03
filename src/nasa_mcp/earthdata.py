@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import json
@@ -24,6 +25,8 @@ from nasa_mcp.compact import (
     count_associations,
     harmony_capabilities_view,
 )
+from nasa_mcp.http_response import read_bounded
+from nasa_mcp.result_middleware import result_limit, to_json
 
 CMR = "https://cmr.earthdata.nasa.gov"
 HARMONY = "https://harmony.earthdata.nasa.gov"
@@ -52,13 +55,15 @@ _RESPONSE_HEADERS = _CMR_HEADER_NAMES | {
     "retry-after",
 }
 _CMR_ADMIN_PATHS = {"caches", "clear-cache", "reset"}
-_HARMONY_USER_ROUTES = re.compile(
-    r"/(?:capabilities|cloud-access(?:\.sh)?"
-    r"|jobs(?:/[^/]+(?:/(?:steps|pause|resume|cancel|skip-preview))?)?"
-    r"|labels|stac(?:/[^/]+(?:/[^/]+)?)?|staging-bucket-policy|versions"
-    r"|service-results/.+|service-image-tag(?:/.+)?|docs(?:/.*)?|schemas/.*|workflow-ui"
-    r"|(?:[^/]+/)?ogc-api-coverages(?:/.*)?|ogc-api-edr(?:/.*)?|[^/]+/wms)/?"
+_HARMONY_READ_ROUTES = re.compile(
+    r"/(?:capabilities|jobs(?:/[^/]+(?:/steps)?)?"
+    r"|stac(?:/[^/]+(?:/[^/]+)?)?|staging-bucket-policy|versions"
+    r"|service-results/.+|service-image-tag(?:/.+)?|docs(?:/.*)?|schemas/.*|workflow-ui)"
 )
+_HARMONY_TRANSFORMS = re.compile(
+    r"/(?:(?:[^/]+/)?ogc-api-coverages(?:/.*)?|ogc-api-edr(?:/.*)?|[^/]+/wms)"
+)
+_CMR_CURSORS = {"cmr-search-after", "cmr-scroll-id"}
 # Requests that can start a Harmony job: Coverages, EDR and WMS transformations.
 _HARMONY_JOB_PATHS = re.compile(r"/ogc-api-(?:coverages|edr)(?:/|$)|/wms/?$")
 
@@ -141,6 +146,14 @@ def _body_kwargs(body: RequestBody | None, headers: dict[str, str]) -> dict[str,
     return {"data": form}
 
 
+def _transfer_link(result: dict, field: str, url: str) -> bool:
+    """Keep a transfer URL whole, including its query and any signature."""
+    if len(to_json({**result, field: url})) > result_limit():
+        return False
+    result[field] = url
+    return True
+
+
 def _redirect(response: httpx.Response, result: dict, token: str) -> dict:
     try:
         target = response.url.join(response.headers["location"])
@@ -153,11 +166,17 @@ def _redirect(response: httpx.Response, result: dict, token: str) -> dict:
     if target.scheme != "https" or target.username or target.password:
         raise ToolError("NASA returned an unexpected redirect.")
     location = str(target)
-    result["location"] = location.replace(token, "***") if token else location
     if target.host == httpx.URL(HARMONY).host and target.port in {None, 443}:
         match = re.fullmatch(r"/jobs/([0-9a-fA-F-]+)", target.path)
         if match:
             result["data"] = {"jobID": match[1]}
+    if not _transfer_link(
+        result, "location", location.replace(token, "***") if token else location
+    ):
+        result["truncated"] = True
+        result["message"] = (
+            "The redirect URL exceeds the MCP size limit. Open it through NASA Earthdata."
+        )
     return result
 
 
@@ -191,22 +210,31 @@ def _http_error(status: int, detail: str, token: str) -> ToolError:
     return ToolError(message)
 
 
+def _oversized_response(response: httpx.Response, result: dict, token: str) -> dict:
+    result["truncated"] = True
+    result["message"] = (
+        "Response exceeds the MCP size limit. Use a smaller search page, "
+        "or request asynchronous Harmony processing for download links."
+    )
+    download_url = _download_url(response, token)
+    if download_url and _transfer_link(result, "download_url", download_url):
+        result["message"] = "Open the download URL directly using your Earthdata Login."
+    return result
+
+
 async def _response_data(response: httpx.Response, result: dict, token: str) -> dict:
     media_type = response.headers.get("content-type", "").partition(";")[0].lower()
     is_json = "json" in media_type
     is_text = media_type.startswith("text/") or "xml" in media_type
-    limit = _RESPONSE_LIMIT if is_json or is_text else _BINARY_LIMIT
     if response.is_error:
         limit = 512
-
-    buffer = bytearray()
-    truncated = False
-    async for chunk in response.aiter_bytes(chunk_size=16_384):
-        remaining = limit - len(buffer)
-        buffer.extend(chunk[:remaining])
-        if len(chunk) > remaining:
-            truncated = True
-            break
+    elif is_json or is_text:
+        limit = _RESPONSE_LIMIT
+    else:
+        # A binary result also needs room for its base64 encoding and metadata.
+        available = max(0, result_limit() - len(to_json({**result, "base64_data": ""})))
+        limit = min(_BINARY_LIMIT, 3 * (available // 4))
+    buffer, truncated = await read_bounded(response, limit)
 
     encoding = response.encoding or "utf-8"
     if response.is_error:
@@ -214,38 +242,30 @@ async def _response_data(response: httpx.Response, result: dict, token: str) -> 
             response.status_code, buffer.decode(encoding, errors="replace"), token
         )
     if truncated:
-        result["truncated"] = True
-        if download_url := _download_url(response, token):
-            result["download_url"] = download_url
-            result["message"] = (
-                "Open the download URL directly using your Earthdata Login."
-            )
-        else:
-            result["message"] = (
-                "Response exceeds the MCP size limit. Use a smaller search page, "
-                "or request asynchronous Harmony processing for download links."
-            )
-    elif buffer and not (is_json or is_text):
+        return _oversized_response(response, result, token)
+    if not buffer:
+        return result
+    if not (is_json or is_text):
         result["base64_data"] = base64.b64encode(buffer).decode("ascii")
-    elif buffer:
-        text = buffer.decode(encoding, errors="replace")
-        if token:  # never hand the Earthdata Login token back in a result
-            text = text.replace(token, "***")
-        if is_json:
-            try:
-                result["data"] = json.loads(text)
-            except ValueError:
-                raise ToolError("NASA returned an invalid JSON response.") from None
-        else:
-            result["text"] = text
+        return result
+    text = buffer.decode(encoding, errors="replace")
+    if token:  # never hand the Earthdata Login token back in a result
+        text = text.replace(token, "***")
+    if is_json:
+        try:
+            result["data"] = json.loads(text)
+        except ValueError:
+            raise ToolError("NASA returned an invalid JSON response.") from None
+    else:
+        result["text"] = text
     return result
 
 
 def _transport_error(
-    exc: httpx.HTTPError, origin: str, token: str, path: str = ""
+    exc: httpx.HTTPError | TimeoutError, origin: str, token: str, path: str = ""
 ) -> ToolError:
     """Say why an Earthdata request failed, without retrying or leaking the token."""
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
         reason = f"no answer within {_TIMEOUT:g} s"
     else:
         reason = f"{type(exc).__name__}: {exc}".rstrip(": ")
@@ -286,15 +306,18 @@ async def _request(
     # GET also starts jobs on Harmony. Never automatically retry or follow an
     # Earthdata request, since the initial operation may already have succeeded.
     try:
-        async with http().stream(
-            method,
-            origin + path,
-            params=query,
-            headers=headers,
-            follow_redirects=False,
-            timeout=_TIMEOUT,
-            **request_body,
-        ) as response:
+        async with (
+            asyncio.timeout(_TIMEOUT),
+            http().stream(
+                method,
+                origin + path,
+                params=query,
+                headers=headers,
+                follow_redirects=False,
+                timeout=_TIMEOUT,
+                **request_body,
+            ) as response,
+        ):
             result = {
                 "status_code": response.status_code,
                 "headers": {
@@ -306,8 +329,27 @@ async def _request(
             if response.has_redirect_location:
                 return _redirect(response, result, token)
             return await _response_data(response, result, token)
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, TimeoutError) as exc:
         raise _transport_error(exc, origin, token, path) from None
+
+
+def _complete_cmr_page(result: dict, *, scrolling: bool = False) -> dict:
+    """Return a complete page or omit its continuation cursors and explain how to retry."""
+    if not result.get("truncated") and len(to_json(result)) <= result_limit():
+        return result
+    headers = result["headers"]
+    if scrolling or "cmr-scroll-id" in headers:
+        hint = "Restart the scroll with a smaller page_size or use CMR Search After."
+    else:
+        hint = "Retry from the same starting cursor with a smaller page_size, or use full=False."
+    return {
+        "status_code": result["status_code"],
+        "headers": {
+            name: value for name, value in headers.items() if name not in _CMR_CURSORS
+        },
+        "truncated": True,
+        "message": f"The CMR page exceeded the MCP size limit. {hint}",
+    }
 
 
 def _bbox(bbox: BBox) -> BBox:
@@ -391,7 +433,9 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
             query={key: value for key, value in query.items() if value is not None},
             pagination={"CMR-Search-After": search_after} if search_after else None,
         )
-        return result if full else cmr_items_view(result, cmr_collection_view)
+        return _complete_cmr_page(
+            result if full else cmr_items_view(result, cmr_collection_view)
+        )
 
     @mcp.tool
     async def cmr_search_granules(
@@ -427,7 +471,9 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
             query=query,
             pagination={"CMR-Search-After": search_after} if search_after else None,
         )
-        return result if full else cmr_items_view(result, cmr_granule_view)
+        return _complete_cmr_page(
+            result if full else cmr_items_view(result, cmr_granule_view)
+        )
 
     @mcp.tool
     async def cmr_request(
@@ -469,6 +515,12 @@ def _register_cmr(mcp: FastMCP, http: HTTPClient) -> None:
         )
         if not full and "data" in result:
             result["data"] = count_associations(result["data"])
+        if (
+            search_after
+            or scroll_id
+            or {"cmr-hits", *_CMR_CURSORS}.intersection(result["headers"])
+        ):
+            return _complete_cmr_page(result, scrolling=bool(scroll_id))
         return result
 
 
@@ -578,23 +630,32 @@ def _register_harmony(mcp: FastMCP, http: HTTPClient) -> None:
     ) -> dict:
         """Call Harmony's documented consumer APIs with their original options.
 
-        Covers OGC Coverages, EDR, WMS, capabilities, jobs and controls,
-        bulk status, steps, labels, STAC, and S3 staging. path starts with /,
+        Covers OGC Coverages, EDR, WMS, capabilities, jobs, bulk status,
+        steps, STAC, and S3 staging policies. path starts with /,
         e.g. /capabilities or /jobs/<job ID>; pass query parameters in query,
         using a list for repeated ones. To upload a polygon, send body.files
         with field=shapefile and content_type application/geo+json (GeoJSON),
         application/vnd.google-earth.kml+xml (KML) or application/shapefile+zip
         (zipped shapefile). Use forceAsync=true on transformation requests to
-        get a job ID and staged result links. /cloud-access returns temporary
-        S3 credentials to the caller. The server uses its configured Earthdata
-        Login token.
+        get a job ID and staged result links. Manage existing jobs through the
+        Harmony Workflow UI and retrieve S3 credentials directly from Harmony.
         """
-        decoded = _path(path)
-        if (decoded != "/" and not _HARMONY_USER_ROUTES.fullmatch(decoded)) or (
-            decoded.startswith(("/service-image-tag", "/service-results/"))
-            and method not in {"GET", "HEAD"}
+        route = _path(path).removesuffix("/") or "/"
+        can_read = method in {"GET", "HEAD"} and (
+            route == "/" or _HARMONY_READ_ROUTES.fullmatch(route)
+        )
+        can_transform = method in {
+            "GET",
+            "HEAD",
+            "POST",
+        } and _HARMONY_TRANSFORMS.fullmatch(route)
+        if not (
+            can_read or can_transform or (method == "POST" and route == "/jobs/status")
         ):
-            raise ToolError("Use a documented Harmony consumer API path.")
+            raise ToolError(
+                "Use a supported Harmony route and method. "
+                "Manage jobs and S3 credentials directly in Harmony."
+            )
         return await _request(http, HARMONY, path, method, query, body, accept)
 
 

@@ -69,8 +69,10 @@ def _trim_lists(value: Any, budget: int) -> tuple[int, dict[str, list[int]]]:
 
 
 def _shorten_strings(value: Any, max_chars: int) -> Any:
-    """Return a copy of value with every string cut to max_chars."""
+    """Shorten prose without changing download links or their signatures."""
     if isinstance(value, str) and len(value) > max_chars:
+        if value.startswith(("https://", "http://", "s3://")):
+            return value
         return f"{value[:max_chars]}… [{len(value) - max_chars:,} more characters]"
     if isinstance(value, list):
         return [_shorten_strings(item, max_chars) for item in value]
@@ -121,11 +123,7 @@ def fit_to_limit(value: Any, limit: int) -> Any:
 def limit_result(result: ToolResult, limit: int) -> ToolResult:
     """Fit a finished tool result, both its text and structured copies, within limit."""
     blocks = list(result.content or [])
-    if (
-        result.is_error
-        or len(blocks) != 1
-        or getattr(blocks[0], "type", None) != "text"
-    ):
+    if result.is_error or len(blocks) != 1 or not isinstance(blocks[0], TextContent):
         return result
     text = blocks[0].text
     if len(text) <= limit:

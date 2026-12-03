@@ -36,10 +36,10 @@ RUN useradd --create-home --uid 10001 appuser
 # when explicitly targeted (`--target test`); the default build skips it.
 FROM base AS test
 RUN pip install ".[dev]"
-COPY . .
+COPY tests ./tests
 USER appuser
 ENTRYPOINT ["pytest"]
-CMD ["-q"]
+CMD ["-q", "-p", "no:cacheprovider", "tests"]
 
 
 # --- Runtime stage (default) ------------------------------------------------
