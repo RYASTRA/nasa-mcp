@@ -460,11 +460,16 @@ _SPACED = re.compile(r"\s{2,}")
 
 
 def _osdr_values(value: Any) -> Any:
-    """OSDR search joins several values with runs of spaces; split them into a list."""
-    if not isinstance(value, str):
+    """OSDR search joins several values with runs of spaces; split them into a list.
+
+    Some records hold a list instead, at times of empty strings; leave those out.
+    """
+    if isinstance(value, str):
+        value = _SPACED.split(value.strip())
+    if not isinstance(value, list):
         return value
-    parts = _SPACED.split(value.strip())
-    return parts[0] if len(parts) == 1 else parts
+    values = [item for item in value if item not in (None, "")]
+    return values[0] if len(values) == 1 else values
 
 
 def _epoch_date(value: Any) -> str | None:
@@ -700,11 +705,13 @@ def eonet_view(data: Any) -> Any:
     events = data.get("events") if isinstance(data, dict) else None
     if not isinstance(events, list):
         return data
-    return {
+    view: dict[str, Any] = {
         "count": len(events),
         "events": [_eonet_event(event) for event in events if isinstance(event, dict)],
-        "more": "full=True returns every recorded position.",
     }
+    if events:
+        view["more"] = "full=True returns every recorded position."
+    return view
 
 
 def _epic_image(item: dict, collection: str) -> dict:

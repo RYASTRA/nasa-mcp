@@ -134,8 +134,9 @@ def _check_date(value: Optional[str], name: str) -> Optional[str]:
 
 
 # Transient upstream conditions worth retrying: rate limits and 5xx. (NASA's APOD
-# endpoint, for instance, intermittently 503s and recovers within seconds.)
-_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+# endpoint, for instance, intermittently 503s and recovers within seconds, and the
+# TLE API's web host answers 508 "Resource Limit Is Reached" when briefly busy.)
+_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504, 508})
 _MAX_ATTEMPTS = 3  # tries for rate limits, 5xx responses and dropped connections
 _MAX_TIMEOUT_ATTEMPTS = 2  # a service that timed out once usually times out again
 _ATTEMPT_TIMEOUT = 15.0  # seconds allowed for each try
